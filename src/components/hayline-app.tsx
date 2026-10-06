@@ -1,0 +1,1002 @@
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { format } from "date-fns";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Gauge,
+  History,
+  MapPinned,
+  Play,
+  Settings,
+  Wheat,
+} from "lucide-react";
+import { GuidanceMap } from "@/components/guidance-map";
+import { FieldPlan } from "@/components/field-plan";
+import { engine, type Job, type SessionRec, type Snap } from "@/lib/engine";
+import { M_PER_FT, areaOf, lengthOf, mpsToKmh, mpsToMph, type Units } from "@/lib/geo";
+
+const JOBS: { id: Job; label: string }[] = [
+  { id: "mow", label: "Mow" },
+  { id: "rake", label: "Rake" },
+  { id: "ted", label: "Ted" },
+  { id: "bale", label: "Bale" },
+];
+
+const PRESETS = [5, 6, 7, 9, 10, 12, 15];
+
+type View = "home" | "work" | "fields" | "history" | "recap" | "plan";
+
+function useSnap(): Snap {
+  return useSyncExternalStore(engine.subscribe, engine.snap, engine.snap);
+}
+
+function areaText(m2: number, units: Units): string {
+  const a = areaOf(Math.max(0, m2), units);
+  const digits = a.value < 10 ? 2 : 1;
+  return a.value.toFixed(digits);
+}
+
+function areaUnit(units: Units): string {
+  return units === "us" ? "ac" : "ha";
+}
+
+function lenText(m: number, units: Units): string {
+  const l = lengthOf(Math.abs(m), units);
+  const n = l.value < 10 ? l.value.toFixed(1) : String(Math.round(l.value));
+  return n + " " + l.unit;
+}
+
+function leftLabel(sec: number | null): string {
+  if (sec == null) return "—";
+  if (sec <= 0) return "Done";
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.round((s % 3600) / 60);
+  if (h > 0) return h + " h " + m + " m";
+  if (m < 1) return "< 1 min";
+  return m + " min";
+}
+
+function clock(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return h + "h " + m + "m";
+  return m + ":" + String(r).padStart(2, "0");
+}
+
+function speedText(mps: number, units: Units): string {
+  const v = units === "us" ? mpsToMph(mps) : mpsToKmh(mps);
+  return v.toFixed(1);
+}
+
+export function HaylineApp() {
+  const snap = useSnap();
+  const [view, setView] = useState<View>("home");
+  const [rig, setRig] = useState(false);
+  const [recap, setRecap] = useState<SessionRec | null>(null);
+  const [confirm, setConfirm] = useState<{ title: string; body: string; go: () => void } | null>(null);
+
+  useEffect(() => {
+    engine.boot();
+  }, []);
+
+  useEffect(() => {
+    if (view !== "work") return;
+    const down = (e: KeyboardEvent) => {
+      const t = e.target;
+      if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) return;
+      if (e.key === "ArrowLeft") engine.setSteer(-1);
+      if (e.key === "ArrowRight") engine.setSteer(1);
+      if (e.key === "a" || e.key === "A") engine.setA();
+      if (e.key === "b" || e.key === "B") engine.setB();
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") engine.setSteer(0);
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      engine.setSteer(0);
+    };
+  }, [view]);
+
+  const openWork = () => setView("work");
+
+  return (
+    <>
+      {view === "home" && (
+        <Home
+          snap={snap}
+          onGps={() => {
+            engine.startGps();
+            openWork();
+          }}
+          onPractice={() => {
+            engine.startPractice();
+            openWork();
+          }}
+          onFields={() => setView("fields")}
+          onPlan={() => setView("plan")}
+          onHistory={() => setView("history")}
+          onRig={() => setRig(true)}
+        />
+      )}
+      {view === "work" && (
+        <Work
+          snap={snap}
+          onEnd={() => {
+            const rec = engine.endSession();
+            if (rec) {
+              setRecap(rec);
+              setView("recap");
+            } else setView("home");
+          }}
+          onRig={() => setRig(true)}
+        />
+      )}
+      {view === "fields" && (
+        <Fields
+          snap={snap}
+          onBack={() => setView("home")}
+          onOpen={(id, sim) => {
+            if (sim) engine.startPractice();
+            else engine.startGps(id);
+            openWork();
+          }}
+          onDelete={(id, name) =>
+            setConfirm({
+              title: "Delete " + name + "?",
+              body: "The boundary, AB line, and coverage for this field are removed. Past sessions stay in the log.",
+              go: () => engine.deleteField(id),
+            })
+          }
+        />
+      )}
+      {view === "history" && <SessionLog snap={snap} onBack={() => setView("home")} />}
+      {view === "plan" && <FieldPlan snap={snap} onBack={() => setView("home")} />}
+      {view === "recap" && recap && (
+        <Recap
+          snap={snap}
+          recap={recap}
+          onDone={() => setView("home")}
+          onAgain={() => {
+            if (recap.fieldId && snap.fields.some((f) => f.id === recap.fieldId && f.sim)) engine.startPractice();
+            else engine.startGps(recap.fieldId);
+            openWork();
+          }}
+        />
+      )}
+      {rig && (
+        <Rig
+          snap={snap}
+          onClose={() => setRig(false)}
+          onClear={() =>
+            setConfirm({
+              title: "Clear this cutting?",
+              body: "Coverage comes off the map. The field outline and AB line stay, ready for the next mowing.",
+              go: () => engine.newCutting(),
+            })
+          }
+          onErase={() =>
+            setConfirm({
+              title: "Erase everything on this phone?",
+              body: "Fields, coverage, and the session log are deleted from this device.",
+              go: () => engine.eraseAll(),
+            })
+          }
+        />
+      )}
+      {confirm && (
+        <div className="fixed inset-0 z-30 flex items-end justify-center bg-bg/80 p-4 sm:items-center">
+          <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-4">
+            <h2 className="text-lg font-semibold">{confirm.title}</h2>
+            <p className="mt-2 text-sm text-muted">{confirm.body}</p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <Action onClick={() => setConfirm(null)}>Cancel</Action>
+              <Action
+                tone="danger"
+                onClick={() => {
+                  confirm.go();
+                  setConfirm(null);
+                }}
+              >
+                Confirm
+              </Action>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function Home({
+  snap,
+  onGps,
+  onPractice,
+  onFields,
+  onPlan,
+  onHistory,
+  onRig,
+}: {
+  snap: Snap;
+  onGps: () => void;
+  onPractice: () => void;
+  onFields: () => void;
+  onPlan: () => void;
+  onHistory: () => void;
+  onRig: () => void;
+}) {
+  const widthShown = snap.units === "us" ? snap.widthFt : snap.widthFt * M_PER_FT;
+  const widthUnit = snap.units === "us" ? "ft" : "m";
+  const recent = snap.fields.slice(0, 3);
+  return (
+    <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto px-4 pt-6 safe-b">
+      <header className="flex items-start justify-between gap-3">
+        <div>
+          <p className="flex items-center gap-2 text-sm font-semibold text-amber">
+            <Wheat className="size-4" aria-hidden />
+            HayLine
+          </p>
+          <h1 className="mt-1 text-3xl font-semibold tracking-tight">Field guidance</h1>
+          <p className="mt-1 text-sm text-muted">Straight AB passes and acres mowed, on the phone you already mount in the cab.</p>
+        </div>
+        <button
+          type="button"
+          aria-label="Rig settings"
+          onClick={onRig}
+          className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-line bg-surface"
+        >
+          <Settings className="size-5" />
+        </button>
+      </header>
+
+      <section className="mt-5 rounded-2xl border border-line bg-surface px-4 py-4">
+        <p className="text-sm text-muted">Mowed this year</p>
+        <p className="num mt-1 text-6xl">
+          {areaText(snap.seasonM2, snap.units)}
+          <span className="ml-2 text-2xl text-muted">{areaUnit(snap.units)}</span>
+        </p>
+      </section>
+
+      <section className="mt-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-muted">Implement width</h2>
+          <p className="text-sm text-muted">{snap.job === "mow" ? "Mower" : JOBS.find((j) => j.id === snap.job)?.label}</p>
+        </div>
+        <div className="mt-2 flex items-center gap-2">
+          <Action onClick={() => engine.setWidthFt(snap.widthFt - (snap.units === "us" ? 0.5 : 0.328))}>−</Action>
+          <div className="flex h-16 flex-1 flex-col items-center justify-center rounded-xl border border-line bg-surface">
+            <span className="num text-4xl">{widthShown.toFixed(1)}</span>
+            <span className="text-xs text-muted">{widthUnit}</span>
+          </div>
+          <Action onClick={() => engine.setWidthFt(snap.widthFt + (snap.units === "us" ? 0.5 : 0.328))}>+</Action>
+        </div>
+        <div className="mt-2 flex flex-wrap gap-2">
+          {PRESETS.map((ft) => (
+            <button
+              key={ft}
+              type="button"
+              onClick={() => engine.setWidthFt(ft)}
+              className={
+                "h-10 rounded-full border px-3 text-sm font-semibold " +
+                (Math.abs(snap.widthFt - ft) < 0.2
+                  ? "border-transparent bg-amber text-amber-ink"
+                  : "border-line bg-surface text-fg")
+              }
+            >
+              {ft} ft
+            </button>
+          ))}
+        </div>
+        <OverlapPicker snap={snap} />
+        <div className="mt-3 grid grid-cols-4 gap-2">
+          {JOBS.map((job) => (
+            <button
+              key={job.id}
+              type="button"
+              onClick={() => engine.setJob(job.id)}
+              className={
+                "h-11 rounded-xl border text-sm font-semibold " +
+                (snap.job === job.id
+                  ? "border-transparent bg-green text-green-ink"
+                  : "border-line bg-surface text-fg")
+              }
+            >
+              {job.label}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <div className="mt-5 grid gap-2">
+        <button
+          type="button"
+          onClick={onGps}
+          className="flex h-14 items-center justify-center gap-2 rounded-xl bg-green text-base font-semibold text-green-ink"
+        >
+          <Play className="size-5" />
+          Start GPS
+        </button>
+        <p className="text-center text-sm text-muted">
+          {snap.jobCount > 0
+            ? "Starts the job on " + (snap.continueName ?? "the outlined fields")
+            : snap.continueName
+              ? "Continues " + snap.continueName
+              : "Starts a new field when the fix locks"}
+        </p>
+        <button
+          type="button"
+          onClick={onPlan}
+          className="flex h-12 items-center justify-center gap-2 rounded-xl border border-line bg-surface text-sm font-semibold"
+        >
+          <MapPinned className="size-4" />
+          Outline fields
+        </button>
+        <button
+          type="button"
+          onClick={onPractice}
+          className="flex h-12 items-center justify-center rounded-xl border border-line bg-surface-2 text-sm font-semibold"
+        >
+          Practice drive
+        </button>
+      </div>
+
+      {snap.jobCount > 0 && (
+        <section className="mt-4 rounded-2xl border border-line bg-surface px-4 py-3">
+          <p className="text-sm text-muted">This job</p>
+          <p className="mt-1 text-lg font-semibold">
+            {snap.jobCount} field{snap.jobCount === 1 ? "" : "s"} · {areaText(snap.jobLeftM2, snap.units)} {areaUnit(snap.units)} left
+          </p>
+          <p className="text-sm text-muted">
+            {snap.jobLeftSec == null
+              ? "Time left shows once the tractor is moving."
+              : leftLabel(snap.jobLeftSec) + " at " + speedText(snap.paceMps, snap.units) + " " + (snap.units === "us" ? "mph" : "km/h")}
+          </p>
+        </section>
+      )}
+
+      <section className="mt-6">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold">Fields</h2>
+          <button type="button" onClick={onFields} className="text-sm font-semibold text-amber">
+            All fields
+          </button>
+        </div>
+        {recent.length === 0 ? (
+          <p className="mt-2 rounded-xl border border-dashed border-line px-3 py-4 text-sm text-muted">
+            No fields yet. Practice drive loads a sample field so you can try the lightbar before you mow.
+          </p>
+        ) : (
+          <ul className="mt-2 grid gap-2">
+            {recent.map((f) => (
+              <li key={f.id} className="flex items-center justify-between rounded-xl border border-line bg-surface px-3 py-3">
+                <div>
+                  <p className="font-semibold">{f.name}</p>
+                  <p className="text-sm text-muted">
+                    {areaText(f.acresM2, snap.units)} {areaUnit(snap.units)} covered
+                    {f.boundaryM2 != null ? " · " + areaText(f.boundaryM2, snap.units) + " " + areaUnit(snap.units) + " field" : ""}
+                    {f.hasAb ? " · AB saved" : ""}
+                  </p>
+                </div>
+                {f.sim && <span className="text-xs font-semibold text-amber">Practice</span>}
+              </li>
+            ))}
+          </ul>
+        )}
+        <button type="button" onClick={onHistory} className="mt-3 flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-line text-sm font-semibold">
+          <History className="size-4" />
+          Session log
+        </button>
+      </section>
+
+      <p className="mt-6 text-sm text-muted">
+        Guidance only — you still drive. Phone GPS is usually 10–15 ft, enough to hold a hay swath, not a crop row. Works with no cell signal once the page is open.
+      </p>
+    </main>
+  );
+}
+
+function Work({ snap, onEnd, onRig }: { snap: Snap; onEnd: () => void; onRig: () => void }) {
+  const coach =
+    snap.message ??
+    (snap.ab === "none"
+      ? "Line up on the first pass, then tap Set A."
+      : snap.ab === "need-b"
+        ? "Drive straight at least 40 ft, then tap Set B."
+        : null);
+  const turning = snap.headland && snap.ab === "set";
+  const tone = turning
+    ? "text-amber"
+    : snap.steer === "on"
+      ? "text-on"
+      : snap.steer == null
+        ? "text-fg"
+        : Math.abs(snap.crossM ?? 0) < 1.2
+          ? "text-amber"
+          : "text-steer";
+  const steerWord = turning
+    ? "HEADLAND"
+    : snap.ab !== "set"
+      ? snap.ab === "need-b"
+        ? "DRIVE ON"
+        : "SET A LINE"
+      : !snap.hasFix
+        ? "NO FIX"
+        : snap.steer === "left"
+          ? "STEER LEFT"
+          : snap.steer === "right"
+            ? "STEER RIGHT"
+            : "ON LINE";
+  const lamps = lampStates(snap.crossM, snap.steer);
+
+  return (
+    <section className="work-screen">
+      <div className="lightbar border-b border-line bg-bg px-3 pt-3 pb-2">
+        <div className="flex items-end justify-between gap-3">
+          <p className={"text-sm font-semibold tracking-wide " + tone}>{steerWord}</p>
+          <p className={"num text-5xl " + tone}>{snap.crossM == null ? "—" : lenText(snap.crossM, snap.units)}</p>
+        </div>
+        <div className="mt-2 flex gap-1">
+          {lamps.map((lamp, i) => (
+            <span key={i} className={"lamp " + (lamp === "off" ? "" : lamp)} />
+          ))}
+        </div>
+      </div>
+      <div className="status-line flex items-center gap-2 border-b border-line px-3 py-1 text-xs text-muted">
+        <p className="min-w-0 flex-1 truncate">
+          {snap.fieldName ?? "Field"}
+          {" · "}
+          {snap.source === "practice" ? "Practice" : snap.gpsStatus === "fix" ? "GPS" : "GPS searching"}
+        </p>
+        <p className="shrink-0">
+          {clock(snap.elapsedSec)}
+          {snap.headland ? " · Headland" : snap.painting ? " · Painting" : " · Paused"}
+          {snap.pass != null && Math.abs(snap.pass) < 40 ? " · Pass " + (snap.pass > 0 ? "+" : "") + snap.pass : ""}
+        </p>
+        <button type="button" aria-label="Rig settings" onClick={onRig} className="flex h-8 w-8 shrink-0 items-center justify-center text-fg">
+          <Settings className="size-4" />
+        </button>
+      </div>
+      <div className="map-stage relative min-h-0">
+        <GuidanceMap />
+        <div className="pointer-events-none absolute top-2 right-16 left-2 grid grid-cols-3 gap-1">
+          <Stat k="Speed" v={snap.speed.toFixed(1)} u={snap.speedUnit} />
+          <Stat
+            k="Mowed"
+            v={areaText(snap.cuttingM2, snap.units)}
+            u={
+              snap.fieldM2 != null
+                ? "of " + areaText(snap.fieldM2, snap.units) + " " + areaUnit(snap.units)
+                : areaUnit(snap.units)
+            }
+          />
+          <Stat
+            k={snap.source === "gps" ? "GPS" : "Today"}
+            v={snap.source === "gps" ? (snap.hasFix ? snap.accuracy.toFixed(0) : "—") : areaText(snap.sessionM2, snap.units)}
+            u={snap.source === "gps" ? snap.accuracyUnit : areaUnit(snap.units)}
+          />
+          {snap.jobCount > 0 && (
+            <div className="col-span-3 rounded-lg bg-bg/85 px-2 py-1">
+              <p className="text-xs text-muted">
+                {snap.jobLeftSec == null
+                  ? "Time left starts when you move"
+                  : (snap.hereName ? snap.hereName + " " + leftLabel(snap.hereLeftSec) + " · " : "") +
+                    "Job " +
+                    leftLabel(snap.jobLeftSec) +
+                    " · " +
+                    speedText(snap.paceMps, snap.units) +
+                    " " +
+                    (snap.units === "us" ? "mph" : "km/h")}
+              </p>
+            </div>
+          )}
+        </div>
+        {coach && (
+          <p className="pointer-events-none absolute bottom-3 left-3 right-16 rounded-xl border border-line bg-surface px-3 py-2 text-sm">
+            {coach}
+          </p>
+        )}
+      </div>
+      <div className="controls grid gap-2 border-t border-line bg-bg p-2 safe-b">
+        <div className="grid grid-cols-4 gap-2">
+          <Action tone={snap.ab === "none" ? "amber" : "ghost"} onClick={() => engine.setA()}>
+            Set A
+          </Action>
+          <Action tone={snap.ab === "need-b" ? "amber" : "ghost"} onClick={() => engine.setB()}>
+            Set B
+          </Action>
+          <Action onClick={() => engine.toggleRecording()}>{snap.recording ? "Pause" : "Paint"}</Action>
+          <Action tone="danger" onClick={onEnd}>
+            End
+          </Action>
+        </div>
+        <div className="grid grid-cols-4 gap-2">
+          <Action tone={snap.boundaryMode ? "green" : "ghost"} onClick={() => engine.toggleBoundary()}>
+            Edge
+          </Action>
+          <Action onClick={() => engine.nudge(-1)}>Nudge L</Action>
+          <Action onClick={() => engine.nudge(1)}>Nudge R</Action>
+          {snap.source === "practice" ? (
+            <Action tone={snap.auto ? "amber" : "ghost"} onClick={() => engine.toggleAuto()}>
+              {snap.auto ? "Stop demo" : "Demo"}
+            </Action>
+          ) : (
+            <Action onClick={() => engine.setAPlus()}>A+</Action>
+          )}
+        </div>
+        {snap.boundaryMode && (
+          <div className="grid grid-cols-2 gap-2">
+            <Action tone="green" onClick={() => engine.closeBoundary()}>
+              Close field · {lenText(snap.perimeterM, snap.units)}
+            </Action>
+            <Action onClick={() => engine.clearBoundary()}>Clear edge</Action>
+          </div>
+        )}
+        {snap.source === "practice" && !snap.auto && (
+          <div className="grid grid-cols-4 gap-2">
+            <Hold label="Steer left" onDown={() => engine.setSteer(-1)} onUp={() => engine.setSteer(0)}>
+              <ChevronLeft className="size-5" />
+            </Hold>
+            <Action onClick={() => engine.bumpThrottle(-1)}>Slower</Action>
+            <Action onClick={() => engine.bumpThrottle(1)}>Faster</Action>
+            <Hold label="Steer right" onDown={() => engine.setSteer(1)} onUp={() => engine.setSteer(0)}>
+              <ChevronRight className="size-5" />
+            </Hold>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function lampStates(crossM: number | null, steer: Snap["steer"]): Array<"off" | "good" | "warn" | "hot"> {
+  const center = 8;
+  const lamps: Array<"off" | "good" | "warn" | "hot"> = Array.from({ length: 17 }, () => "off");
+  if (steer === "on" || crossM == null) {
+    lamps[center] = "good";
+    if (steer === "on") {
+      lamps[center - 1] = "good";
+      lamps[center + 1] = "good";
+    }
+    return lamps;
+  }
+  const count = Math.max(1, Math.round(Math.min(Math.abs(crossM) / 2.4, 1) * 8));
+  const dir = steer === "right" ? 1 : -1;
+  for (let i = 1; i <= count; i++) {
+    const idx = center + dir * i;
+    lamps[idx] = i >= 6 ? "hot" : "warn";
+  }
+  return lamps;
+}
+
+function OverlapPicker({ snap }: { snap: Snap }) {
+  const us = snap.units === "us";
+  const shown = us ? snap.overlapFt : snap.overlapFt * M_PER_FT;
+  const unit = us ? "ft" : "m";
+  const widthShown = us ? snap.widthFt : snap.widthFt * M_PER_FT;
+  const passFt = Math.max(snap.widthFt - snap.overlapFt, snap.widthFt * 0.55);
+  const passShown = us ? passFt : passFt * M_PER_FT;
+  const presetsFt = [0, 0.5, 1, 1.5, 2];
+  return (
+    <div className="mt-4">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-muted">Overlap</h2>
+        <p className="text-sm text-muted">
+          Pass every {passShown.toFixed(1)} {unit}
+        </p>
+      </div>
+      <p className="mt-1 text-sm text-muted">
+        Taken off the {widthShown.toFixed(1)} {unit} mower so the next pass covers the last cut.
+      </p>
+      <div className="mt-2 flex items-center gap-2">
+        <Action onClick={() => engine.setOverlapFt(snap.overlapFt - 0.5)}>−</Action>
+        <div className="flex h-16 flex-1 flex-col items-center justify-center rounded-xl border border-line bg-surface">
+          <span className="num text-4xl">{shown.toFixed(1)}</span>
+          <span className="text-xs text-muted">{unit}</span>
+        </div>
+        <Action onClick={() => engine.setOverlapFt(snap.overlapFt + 0.5)}>+</Action>
+      </div>
+      <div className="mt-2 flex flex-wrap gap-2">
+        {presetsFt.map((ft) => {
+          const label = ft === 0 ? "None" : (us ? ft.toFixed(1) : (ft * M_PER_FT).toFixed(2)) + " " + unit;
+          return (
+            <button
+              key={ft}
+              type="button"
+              onClick={() => engine.setOverlapFt(ft)}
+              className={
+                "h-10 rounded-full border px-3 text-sm font-semibold " +
+                (Math.abs(snap.overlapFt - ft) < 0.08
+                  ? "border-transparent bg-amber text-amber-ink"
+                  : "border-line bg-surface text-fg")
+              }
+            >
+              {label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function Stat({ k, v, u }: { k: string; v: string; u: string }) {
+  return (
+    <div className="rounded-lg bg-bg/85 px-2 py-1">
+      <p className="text-xs text-muted">{k}</p>
+      <p className="num text-2xl">{v}</p>
+      <p className="truncate text-xs text-muted">{u}</p>
+    </div>
+  );
+}
+
+function Fields({
+  snap,
+  onBack,
+  onOpen,
+  onDelete,
+}: {
+  snap: Snap;
+  onBack: () => void;
+  onOpen: (id: string, sim: boolean) => void;
+  onDelete: (id: string, name: string) => void;
+}) {
+  const [name, setName] = useState("");
+  const [editId, setEditId] = useState<string | null>(null);
+  return (
+    <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto safe-b">
+      <SheetHeader title="Fields" onBack={onBack} />
+      {snap.fields.length === 0 ? (
+        <p className="px-4 text-sm text-muted">No fields saved yet.</p>
+      ) : (
+        <ul className="grid gap-2 px-4">
+          {snap.fields.map((f) => (
+            <li key={f.id} className="rounded-xl border border-line bg-surface p-3">
+              {editId === f.id ? (
+                <form
+                  className="flex gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    engine.renameField(f.id, name);
+                    setEditId(null);
+                  }}
+                >
+                  <input
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="h-12 flex-1 rounded-xl border border-line bg-bg px-3 text-base"
+                    aria-label="Field name"
+                  />
+                  <Action tone="green" onClick={() => { engine.renameField(f.id, name); setEditId(null); }}>
+                    Save
+                  </Action>
+                </form>
+              ) : (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-semibold">{f.name}</p>
+                      <p className="text-sm text-muted">
+                        {areaText(f.acresM2, snap.units)} {areaUnit(snap.units)} covered
+                        {f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : ""}
+                        {f.hasAb ? " · AB line saved" : ""}
+                        {f.sim ? " · Practice" : ""}
+                      </p>
+                    </div>
+                    <MapPinned className="size-4 text-amber" aria-hidden />
+                  </div>
+                  <div className="mt-3 grid grid-cols-3 gap-2">
+                    <Action tone="green" onClick={() => onOpen(f.id, f.sim)}>
+                      Guide
+                    </Action>
+                    <Action
+                      onClick={() => {
+                        setEditId(f.id);
+                        setName(f.name);
+                      }}
+                    >
+                      Rename
+                    </Action>
+                    <Action tone="danger" onClick={() => onDelete(f.id, f.name)}>
+                      Delete
+                    </Action>
+                  </div>
+                  {!f.sim && (
+                    <div className="mt-2">
+                      <Action tone={f.inJob ? "green" : "ghost"} onClick={() => engine.toggleJobField(f.id)}>
+                        {f.inJob ? "In this job" : "Add to job"}
+                      </Action>
+                    </div>
+                  )}
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </main>
+  );
+}
+
+function SessionLog({ snap, onBack }: { snap: Snap; onBack: () => void }) {
+  return (
+    <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto safe-b">
+      <SheetHeader title="Session log" onBack={onBack} />
+      {snap.sessions.length === 0 ? (
+        <p className="px-4 text-sm text-muted">Finished jobs land here with acres, time, and average speed.</p>
+      ) : (
+        <ul className="grid gap-2 px-4">
+          {snap.sessions.map((s) => (
+            <li key={s.id} className="rounded-xl border border-line bg-surface px-3 py-3">
+              <div className="flex items-baseline justify-between gap-2">
+                <p className="font-semibold">{s.fieldName}</p>
+                <p className="num text-2xl">
+                  {areaText(s.acresM2, snap.units)}
+                  <span className="ml-1 text-sm text-muted">{areaUnit(snap.units)}</span>
+                </p>
+              </div>
+              <p className="mt-1 text-sm text-muted">
+                {JOBS.find((j) => j.id === s.job)?.label} · {format(s.started, "MMM d · h:mm a")} · {clock(s.seconds)} ·{" "}
+                {speedText(s.avgMps, snap.units)} {snap.units === "us" ? "mph" : "km/h"}
+                {s.overlapM2 > 1 ? " · overlap " + areaText(s.overlapM2, snap.units) : ""}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </main>
+  );
+}
+
+function Recap({
+  snap,
+  recap,
+  onDone,
+  onAgain,
+}: {
+  snap: Snap;
+  recap: SessionRec;
+  onDone: () => void;
+  onAgain: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const summary =
+    recap.fieldName +
+    ": " +
+    areaText(recap.acresM2, snap.units) +
+    " " +
+    areaUnit(snap.units) +
+    " " +
+    recap.job +
+    " in " +
+    clock(recap.seconds);
+  return (
+    <main className="mx-auto flex min-h-dvh w-full max-w-lg flex-col px-4 pt-8 safe-b">
+      <p className="text-sm font-semibold text-amber">Job saved</p>
+      <h1 className="mt-2 text-3xl font-semibold">{recap.fieldName}</h1>
+      <p className="num mt-4 text-6xl">
+        {areaText(recap.acresM2, snap.units)}
+        <span className="ml-2 text-2xl text-muted">{areaUnit(snap.units)}</span>
+      </p>
+      <p className="mt-1 text-sm text-muted">New coverage this outing. The field total stays on the map.</p>
+      <dl className="mt-5 grid grid-cols-2 gap-2">
+        <Tile k="Time" v={clock(recap.seconds)} />
+        <Tile k="Average" v={speedText(recap.avgMps, snap.units) + (snap.units === "us" ? " mph" : " km/h")} />
+        <Tile k="Overlap" v={areaText(recap.overlapM2, snap.units) + " " + areaUnit(snap.units)} />
+        <Tile k="Distance" v={lenText(recap.distanceM, snap.units)} />
+      </dl>
+      <div className="mt-auto grid gap-2 pt-6">
+        <Action
+          onClick={() => {
+            void navigator.clipboard?.writeText(summary).then(() => setCopied(true));
+          }}
+        >
+          {copied ? "Copied" : "Copy summary"}
+        </Action>
+        <button type="button" onClick={onAgain} className="h-12 rounded-xl border border-line bg-surface-2 text-sm font-semibold">
+          Keep going
+        </button>
+        <button type="button" onClick={onDone} className="h-14 rounded-xl bg-green text-base font-semibold text-green-ink">
+          Done
+        </button>
+      </div>
+    </main>
+  );
+}
+
+function Tile({ k, v }: { k: string; v: string }) {
+  return (
+    <div className="rounded-xl border border-line bg-surface px-3 py-3">
+      <dt className="text-xs text-muted">{k}</dt>
+      <dd className="num mt-1 text-2xl">{v}</dd>
+    </div>
+  );
+}
+
+function Rig({
+  snap,
+  onClose,
+  onClear,
+  onErase,
+}: {
+  snap: Snap;
+  onClose: () => void;
+  onClear: () => void;
+  onErase: () => void;
+}) {
+  const [backup, setBackup] = useState("");
+  const [note, setNote] = useState<string | null>(null);
+  const [fieldName, setFieldName] = useState(snap.fieldName ?? "");
+  const offsetShown = snap.units === "us" ? snap.offsetFt : snap.offsetFt * M_PER_FT;
+  return (
+    <div className="fixed inset-0 z-20 overflow-auto bg-bg safe-b">
+      <div className="mx-auto w-full max-w-lg">
+        <SheetHeader title="Rig" onBack={onClose} />
+        <div className="grid gap-4 px-4 pb-8">
+          <label className="grid gap-1 text-sm">
+            <span className="font-semibold">Field name</span>
+            <input
+              value={fieldName}
+              onChange={(e) => setFieldName(e.target.value)}
+              onBlur={() => engine.rename(fieldName)}
+              className="h-12 rounded-xl border border-line bg-surface px-3 text-base"
+            />
+          </label>
+          <div>
+            <p className="text-sm font-semibold">Units</p>
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <Action tone={snap.units === "us" ? "amber" : "ghost"} onClick={() => engine.setUnits("us")}>
+                Feet & acres
+              </Action>
+              <Action tone={snap.units === "metric" ? "amber" : "ghost"} onClick={() => engine.setUnits("metric")}>
+                Meters & hectares
+              </Action>
+            </div>
+          </div>
+          <div>
+            <OverlapPicker snap={snap} />
+          </div>
+          <div>
+            <p className="text-sm font-semibold">Antenna left or right of the implement</p>
+            <p className="text-sm text-muted">Positive means the phone is right of the mower center.</p>
+            <div className="mt-2 flex items-center gap-2">
+              <Action onClick={() => engine.setOffsetFt(snap.offsetFt - (snap.units === "us" ? 0.5 : 0.328))}>−</Action>
+              <div className="flex h-12 flex-1 items-center justify-center rounded-xl border border-line bg-surface">
+                <span className="num text-2xl">
+                  {offsetShown.toFixed(1)} {snap.units === "us" ? "ft" : "m"}
+                </span>
+              </div>
+              <Action onClick={() => engine.setOffsetFt(snap.offsetFt + (snap.units === "us" ? 0.5 : 0.328))}>+</Action>
+            </div>
+          </div>
+          <Action tone={snap.countHeadlands ? "green" : "ghost"} onClick={() => engine.setCountHeadlands(!snap.countHeadlands)}>
+            {snap.countHeadlands ? "Counting headland turns" : "Skip headlands — don’t paint turns"}
+          </Action>
+          <Action onClick={() => engine.resetAb()}>Clear AB line</Action>
+          <Action onClick={onClear}>New cutting — clear coverage</Action>
+          <div>
+            <p className="text-sm font-semibold">Move data to another phone</p>
+            <p className="text-sm text-muted">Copy a backup here, paste it on the other phone, then restore.</p>
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <Action
+                onClick={() => {
+                  const raw = engine.exportBackup();
+                  setBackup(raw);
+                  void navigator.clipboard?.writeText(raw).then(
+                    () => setNote("Backup copied."),
+                    () => setNote("Backup is in the box. Copy it by hand if needed."),
+                  );
+                }}
+              >
+                Copy backup
+              </Action>
+              <Action
+                onClick={() => {
+                  const ok = engine.importBackup(backup);
+                  setNote(ok ? "Backup restored." : "That backup could not be read.");
+                }}
+              >
+                Restore
+              </Action>
+            </div>
+            <textarea
+              value={backup}
+              onChange={(e) => setBackup(e.target.value)}
+              rows={4}
+              className="mt-2 w-full rounded-xl border border-line bg-surface p-3 text-xs"
+              placeholder="Paste a backup here"
+            />
+            {note && <p className="mt-1 text-sm text-amber">{note}</p>}
+          </div>
+          <Action tone="danger" onClick={onErase}>
+            Erase all data on this phone
+          </Action>
+          <p className="flex items-start gap-2 text-sm text-muted">
+            <Gauge className="mt-0.5 size-4 shrink-0" />
+            Screen stays awake while a job is running. Coverage pauses automatically in a headland turn unless you turn that off.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SheetHeader({ title, onBack }: { title: string; onBack: () => void }) {
+  return (
+    <header className="flex items-center gap-3 px-4 pt-5 pb-4">
+      <button
+        type="button"
+        aria-label="Back"
+        onClick={onBack}
+        className="flex h-12 w-12 items-center justify-center rounded-xl border border-line bg-surface"
+      >
+        <ChevronLeft className="size-5" />
+      </button>
+      <h1 className="text-xl font-semibold">{title}</h1>
+    </header>
+  );
+}
+
+function Action({
+  children,
+  onClick,
+  tone = "ghost",
+  disabled,
+}: {
+  children: ReactNode;
+  onClick?: () => void;
+  tone?: "green" | "amber" | "ghost" | "danger";
+  disabled?: boolean;
+}) {
+  const toneClass =
+    tone === "green"
+      ? "border-transparent bg-green text-green-ink"
+      : tone === "amber"
+        ? "border-transparent bg-amber text-amber-ink"
+        : tone === "danger"
+          ? "border-line bg-surface-2 text-steer"
+          : "border-line bg-surface-2 text-fg";
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className={"flex h-12 items-center justify-center rounded-xl border px-2 text-sm font-semibold " + toneClass}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Hold({
+  label,
+  onDown,
+  onUp,
+  children,
+}: {
+  label: string;
+  onDown: () => void;
+  onUp: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      className="flex h-12 touch-none items-center justify-center rounded-xl border border-line bg-surface-2"
+      onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        onDown();
+      }}
+      onPointerUp={onUp}
+      onPointerCancel={onUp}
+    >
+      {children}
+    </button>
+  );
+}

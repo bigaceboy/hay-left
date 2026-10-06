@@ -1,0 +1,1555 @@
+import {
+  CELL_M,
+  FT_PER_M,
+  M2_PER_ACRE,
+  M_PER_FT,
+  acreScale,
+  alongTrack,
+  areaOf,
+  crossTrack,
+  fromLocal,
+  lengthOf,
+  makeAb,
+  mpsToKmh,
+  mpsToMph,
+  nearestSwath,
+  packCells,
+  polygonArea,
+  polylineLength,
+  pointInPolygon,
+  stampSwath,
+  toLocal,
+  unpackCells,
+  wrapAngle,
+  type AbLine,
+  type LngLat,
+  type Units,
+  type XY,
+} from "@/lib/geo";
+
+export type Job = "mow" | "rake" | "ted" | "bale";
+
+export type FieldRec = {
+  id: string;
+  name: string;
+  sim: boolean;
+  created: number;
+  updated: number;
+  origin: LngLat | null;
+  boundary: XY[];
+  boundaryClosed: boolean;
+  pointA: XY | null;
+  ab: { ax: number; ay: number; bx: number; by: number; nudge: number } | null;
+  path: XY[][];
+  coveredB64: string;
+  acresM2: number;
+  pose: XY & { heading: number } | null;
+};
+
+export type SessionRec = {
+  id: string;
+  fieldId: string;
+  fieldName: string;
+  job: Job;
+  started: number;
+  seconds: number;
+  acresM2: number;
+  overlapM2: number;
+  distanceM: number;
+  avgMps: number;
+};
+
+type GpsStatus = "idle" | "searching" | "fix" | "denied" | "unavailable";
+
+export type Snap = {
+  booted: boolean;
+  units: Units;
+  widthFt: number;
+  overlapFt: number;
+  overlapPct: number;
+  offsetFt: number;
+  job: Job;
+  countHeadlands: boolean;
+  running: boolean;
+  source: "gps" | "practice" | null;
+  gpsStatus: GpsStatus;
+  recording: boolean;
+  painting: boolean;
+  boundaryMode: boolean;
+  hasFix: boolean;
+  speed: number;
+  speedUnit: string;
+  accuracy: number;
+  accuracyUnit: string;
+  cuttingM2: number;
+  sessionM2: number;
+  overlapM2: number;
+  fieldM2: number | null;
+  perimeterM: number;
+  elapsedSec: number;
+  pass: number | null;
+  /** Signed meters. Positive = left of the line (steer right). */
+  crossM: number | null;
+  steer: "left" | "right" | "on" | null;
+  ab: "none" | "need-b" | "set";
+  message: string | null;
+  fieldName: string | null;
+  fieldId: string | null;
+  fieldSim: boolean;
+  auto: boolean;
+  headland: boolean;
+  continueName: string | null;
+  fields: {
+    id: string;
+    name: string;
+    sim: boolean;
+    acresM2: number;
+    boundaryM2: number | null;
+    updated: number;
+    hasAb: boolean;
+    inJob: boolean;
+  }[];
+  sessions: SessionRec[];
+  seasonM2: number;
+  jobCount: number;
+  jobLeftM2: number;
+  jobLeftSec: number | null;
+  hereName: string | null;
+  hereLeftSec: number | null;
+  paceMps: number;
+  rings: PlanRing[];
+};
+
+export type PlanRing = {
+  id: string;
+  name: string;
+  origin: LngLat | null;
+  boundary: XY[];
+  closed: boolean;
+  inJob: boolean;
+  boundaryM2: number | null;
+  coveredM2: number;
+  leftSec: number | null;
+};
+
+const STORAGE_KEY = "hayline.v1";
+const PRACTICE_ORIGIN: LngLat = { lng: -83.2199, lat: 36.34876 };
+const HALF_L = 160;
+const HALF_W = 55;
+const MIN_AB_M = 12;
+const DEADBAND_M = 0.45;
+
+type Persisted = {
+  v: 1;
+  units: Units;
+  widthM: number;
+  overlapPct: number;
+  overlapM?: number;
+  offsetM: number;
+  job: Job;
+  countHeadlands: boolean;
+  activeFieldId: string | null;
+  jobIds?: string[];
+  paceMps?: number;
+  fields: FieldRec[];
+  sessions: SessionRec[];
+};
+
+type Live = {
+  booted: boolean;
+  units: Units;
+  widthM: number;
+  overlapPct: number;
+  overlapM: number;
+  offsetM: number;
+  job: Job;
+  countHeadlands: boolean;
+  fields: FieldRec[];
+  sessions: SessionRec[];
+  activeFieldId: string | null;
+  jobIds: string[];
+  paceMps: number;
+  running: boolean;
+  source: "gps" | "practice" | null;
+  gpsStatus: GpsStatus;
+  recording: boolean;
+  boundaryMode: boolean;
+  hasFix: boolean;
+  x: number;
+  y: number;
+  heading: number;
+  speedMps: number;
+  accuracyM: number;
+  sessionStarted: number | null;
+  pausedMs: number;
+  pauseStarted: number | null;
+  movingMs: number;
+  sessionDistanceM: number;
+  sessionNew: number;
+  sessionOverlap: number;
+  overlapKeys: Set<string>;
+  recentStamp: Set<string>;
+  covered: Set<string>;
+  acreScale: number;
+  path: XY[][];
+  boundary: XY[];
+  boundaryClosed: boolean;
+  pointA: XY | null;
+  ab: AbLine | null;
+  message: string | null;
+  headland: boolean;
+  simSteer: number;
+  simThrottle: number;
+  auto: boolean;
+  autoPass: number;
+  autoForward: boolean;
+  autoLatch: boolean;
+  lastPaint: XY | null;
+  gpsReady: boolean;
+  lastMoveAt: number;
+};
+
+function uid(): string {
+  return crypto.randomUUID();
+}
+
+function blankLive(): Live {
+  return {
+    booted: false,
+    units: "us",
+    widthM: 9 * M_PER_FT,
+    overlapPct: 0,
+    overlapM: 0,
+    offsetM: 0,
+    job: "mow",
+    countHeadlands: false,
+    fields: [],
+    sessions: [],
+    activeFieldId: null,
+    jobIds: [],
+    paceMps: 0,
+    running: false,
+    source: null,
+    gpsStatus: "idle",
+    recording: true,
+    boundaryMode: false,
+    hasFix: false,
+    x: 0,
+    y: 0,
+    heading: 0,
+    speedMps: 0,
+    accuracyM: 0,
+    sessionStarted: null,
+    pausedMs: 0,
+    pauseStarted: null,
+    movingMs: 0,
+    sessionDistanceM: 0,
+    sessionNew: 0,
+    sessionOverlap: 0,
+    overlapKeys: new Set(),
+    recentStamp: new Set(),
+    covered: new Set(),
+    acreScale: acreScale(9 * M_PER_FT),
+    path: [],
+    boundary: [],
+    boundaryClosed: false,
+    pointA: null,
+    ab: null,
+    message: null,
+    headland: false,
+    simSteer: 0,
+    simThrottle: 0.48,
+    auto: false,
+    autoPass: 0,
+    autoForward: true,
+    autoLatch: false,
+    lastPaint: null,
+    gpsReady: false,
+    lastMoveAt: 0,
+  };
+}
+
+const state = blankLive();
+let cached: Snap | null = null;
+let dirty = true;
+const listeners = new Set<() => void>();
+let emitTimer = 0;
+let simRaf = 0;
+let simLast = 0;
+let coastRaf = 0;
+let coastLast = 0;
+let lastRealFixAt = 0;
+let lastRealX = 0;
+let lastRealY = 0;
+let snapFix = false;
+let holdCoast = false;
+let clockTimer = 0;
+let persistTimer = 0;
+let watchId = 0;
+let msgTimer = 0;
+let wakeLock: WakeLockSentinel | null = null;
+
+function spacingM(): number {
+  const overlap = Math.min(state.widthM * 0.45, Math.max(0, state.overlapM));
+  return Math.max(0.5, state.widthM - overlap);
+}
+
+function rememberOverlap(meters: number): void {
+  state.overlapM = Math.min(state.widthM * 0.45, Math.max(0, meters));
+  state.overlapPct = state.widthM > 0 ? (state.overlapM / state.widthM) * 100 : 0;
+}
+
+function activeField(): FieldRec | null {
+  return state.fields.find((f) => f.id === state.activeFieldId) ?? null;
+}
+
+function preferredRealField(): FieldRec | undefined {
+  const job = state.jobIds
+    .map((id) => state.fields.find((f) => f.id === id && !f.sim))
+    .filter((f): f is FieldRec => Boolean(f))
+    .sort((a, b) => b.updated - a.updated);
+  if (job[0]) return job[0];
+  return [...state.fields].filter((f) => !f.sim).sort((a, b) => b.updated - a.updated)[0];
+}
+
+function fieldBoundary(f: FieldRec): { ring: XY[]; closed: boolean } {
+  if (f.id === state.activeFieldId) return { ring: state.boundary, closed: state.boundaryClosed };
+  return { ring: f.boundary, closed: f.boundaryClosed };
+}
+
+function fieldAreaM2(f: FieldRec): number | null {
+  const { ring, closed } = fieldBoundary(f);
+  if (!closed || ring.length < 3) return null;
+  return polygonArea(ring);
+}
+
+function fieldCoveredM2(f: FieldRec): number {
+  return f.id === state.activeFieldId ? cuttingM2() : f.acresM2;
+}
+
+function secondsFor(leftM2: number): number | null {
+  const rate = state.paceMps * spacingM();
+  if (leftM2 <= 1) return 0;
+  if (rate < 0.25) return null;
+  return leftM2 / rate;
+}
+
+function tractorLngLat(): LngLat | null {
+  const host = activeField();
+  if (!host?.origin || !state.hasFix) return null;
+  return fromLocal(host.origin, state.x, state.y);
+}
+
+function jobOutlines(): XY[][] {
+  const host = activeField();
+  if (!host?.origin) return [];
+  const rings: XY[][] = [];
+  for (const id of state.jobIds) {
+    const f = state.fields.find((x) => x.id === id);
+    if (!f?.origin || f.id === host.id || f.sim || !f.boundaryClosed || f.boundary.length < 3) continue;
+    rings.push(
+      f.boundary.map((p) => {
+        const ll = fromLocal(f.origin as LngLat, p.x, p.y);
+        return toLocal(host.origin as LngLat, ll.lng, ll.lat);
+      }),
+    );
+  }
+  return rings;
+}
+
+function fieldContaining(ll: LngLat): FieldRec | null {
+  for (const id of state.jobIds) {
+    const f = state.fields.find((x) => x.id === id);
+    if (!f?.origin || f.sim) continue;
+    const { ring, closed } = fieldBoundary(f);
+    if (!closed || ring.length < 3) continue;
+    const p = toLocal(f.origin, ll.lng, ll.lat);
+    if (pointInPolygon(p, ring)) return f;
+  }
+  return null;
+}
+
+function emitNow(): void {
+  dirty = true;
+  if (emitTimer) {
+    clearTimeout(emitTimer);
+    emitTimer = 0;
+  }
+  for (const l of listeners) l();
+}
+
+function emitSoon(): void {
+  dirty = true;
+  if (emitTimer) return;
+  emitTimer = window.setTimeout(() => {
+    emitTimer = 0;
+    for (const l of listeners) l();
+  }, 100);
+}
+
+function say(text: string): void {
+  state.message = text;
+  if (msgTimer) clearTimeout(msgTimer);
+  msgTimer = window.setTimeout(() => {
+    state.message = null;
+    emitNow();
+  }, 4200);
+  emitNow();
+}
+
+function cellM2(): number {
+  return CELL_M * CELL_M * (state.acreScale || acreScale(state.widthM));
+}
+
+function cuttingM2(): number {
+  return state.covered.size * cellM2();
+}
+
+function sessionM2(): number {
+  return state.sessionNew * cellM2();
+}
+
+function overlapSessionM2(): number {
+  return state.sessionOverlap * cellM2();
+}
+
+function buildSnap(): Snap {
+  const units = state.units;
+  const speed = units === "us" ? mpsToMph(state.speedMps) : mpsToKmh(state.speedMps);
+  const acc = lengthOf(state.accuracyM, units);
+  let crossM: number | null = null;
+  let steer: Snap["steer"] = null;
+  let pass: number | null = null;
+  if (state.ab && state.hasFix) {
+    const p = here();
+    const cross = crossTrack(state.ab, p);
+    const nearest = nearestSwath(cross, spacingM());
+    crossM = nearest.err;
+    pass = nearest.n;
+    if (nearest.err > DEADBAND_M) steer = "right";
+    else if (nearest.err < -DEADBAND_M) steer = "left";
+    else steer = "on";
+  }
+  const now = Date.now();
+  let paused = state.pausedMs;
+  if (!state.recording && state.pauseStarted) paused += now - state.pauseStarted;
+  const elapsedSec = state.sessionStarted
+    ? Math.max(0, (now - state.sessionStarted - paused) / 1000)
+    : 0;
+  const boundaryM2 = state.boundaryClosed ? polygonArea(state.boundary) : null;
+  const year = new Date().getFullYear();
+  let seasonM2 = 0;
+  for (const s of state.sessions) {
+    if (s.job === "mow" && new Date(s.started).getFullYear() === year) seasonM2 += s.acresM2;
+  }
+  const recent = preferredRealField();
+  const ll = tractorLngLat();
+  const inside = ll ? fieldContaining(ll) : null;
+  const rings: PlanRing[] = [];
+  let jobLeftM2 = 0;
+  let jobLeftSec = 0;
+  let jobTimed = 0;
+  let jobCount = 0;
+  for (const f of state.fields) {
+    if (f.sim) continue;
+    const boundaryM2 = fieldAreaM2(f);
+    const coveredM2 = fieldCoveredM2(f);
+    const leftM2 = boundaryM2 == null ? 0 : Math.max(0, boundaryM2 - coveredM2);
+    const inJob = state.jobIds.includes(f.id);
+    const leftSec = boundaryM2 == null ? null : secondsFor(leftM2);
+    if (inJob && boundaryM2 != null) {
+      jobCount += 1;
+      jobLeftM2 += leftM2;
+      if (leftSec != null) {
+        jobLeftSec += leftSec;
+        jobTimed += 1;
+      }
+    }
+    rings.push({
+      id: f.id,
+      name: f.name,
+      origin: f.origin,
+      boundary: (f.id === state.activeFieldId ? state.boundary : f.boundary).map((p) => ({ x: p.x, y: p.y })),
+      closed: f.id === state.activeFieldId ? state.boundaryClosed : f.boundaryClosed,
+      inJob,
+      boundaryM2,
+      coveredM2,
+      leftSec,
+    });
+  }
+  const hereArea = inside ? fieldAreaM2(inside) : null;
+  const hereLeft = inside && hereArea != null ? Math.max(0, hereArea - fieldCoveredM2(inside)) : null;
+
+  return {
+    booted: state.booted,
+    units,
+    widthFt: state.widthM * FT_PER_M,
+    overlapFt: state.overlapM * FT_PER_M,
+    overlapPct: state.overlapPct,
+    offsetFt: state.offsetM * FT_PER_M,
+    job: state.job,
+    countHeadlands: state.countHeadlands,
+    running: state.running,
+    source: state.source,
+    gpsStatus: state.gpsStatus,
+    recording: state.recording,
+    painting: state.running && state.recording && !state.headland && state.hasFix,
+    boundaryMode: state.boundaryMode,
+    hasFix: state.hasFix,
+    speed,
+    speedUnit: units === "us" ? "mph" : "km/h",
+    accuracy: acc.value,
+    accuracyUnit: acc.unit,
+    cuttingM2: cuttingM2(),
+    sessionM2: sessionM2(),
+    overlapM2: overlapSessionM2(),
+    fieldM2: boundaryM2,
+    perimeterM: polylineLength(state.boundary),
+    elapsedSec,
+    pass,
+    crossM,
+    steer,
+    ab: state.ab ? "set" : state.pointA ? "need-b" : "none",
+    message: state.message,
+    fieldName: activeField()?.name ?? null,
+    fieldId: state.activeFieldId,
+    fieldSim: activeField()?.sim ?? false,
+    auto: state.auto,
+    headland: state.headland,
+    continueName: recent?.name ?? null,
+    fields: [...state.fields]
+      .sort((a, b) => b.updated - a.updated)
+      .map((f) => ({
+        id: f.id,
+        name: f.name,
+        sim: f.sim,
+        acresM2: f.id === state.activeFieldId ? cuttingM2() : f.acresM2,
+        boundaryM2: fieldAreaM2(f),
+        updated: f.updated,
+        hasAb: f.id === state.activeFieldId ? Boolean(state.ab) : Boolean(f.ab),
+        inJob: state.jobIds.includes(f.id),
+      })),
+    sessions: state.sessions.slice(0, 80),
+    seasonM2,
+    jobCount,
+    jobLeftM2,
+    jobLeftSec: jobTimed > 0 ? jobLeftSec : null,
+    hereName: inside?.name ?? null,
+    hereLeftSec: hereLeft == null ? null : secondsFor(hereLeft),
+    paceMps: state.paceMps,
+    rings,
+  };
+}
+
+function loadField(f: FieldRec): void {
+  state.activeFieldId = f.id;
+  state.covered = f.coveredB64 ? unpackCells(f.coveredB64) : new Set();
+  state.path = Array.isArray(f.path)
+    ? f.path.filter(Array.isArray).map((stroke) => stroke.map((p) => ({ x: p.x, y: p.y })))
+    : [];
+  state.boundary = f.boundary.map((p) => ({ x: p.x, y: p.y }));
+  state.boundaryClosed = f.boundaryClosed;
+  state.pointA = f.pointA ? { ...f.pointA } : null;
+  state.ab = f.ab ? makeAb({ x: f.ab.ax, y: f.ab.ay }, { x: f.ab.bx, y: f.ab.by }, f.ab.nudge) : null;
+  state.acreScale = f.acresM2 > 0 && state.covered.size > 0 ? f.acresM2 / (state.covered.size * CELL_M * CELL_M) : acreScale(state.widthM);
+  const pose = f.pose;
+  if (pose) {
+    state.x = pose.x;
+    state.y = pose.y;
+    state.heading = pose.heading;
+    state.hasFix = true;
+  } else if (f.sim) {
+    state.x = HALF_W - state.widthM;
+    state.y = -HALF_L + 8;
+    state.heading = 0;
+    state.hasFix = true;
+  } else {
+    state.hasFix = false;
+  }
+  const tail = state.path[state.path.length - 1];
+  state.lastPaint = tail && tail.length ? { ...tail[tail.length - 1] } : null;
+  state.sessionNew = 0;
+  state.sessionOverlap = 0;
+  state.overlapKeys = new Set();
+  state.recentStamp.clear();
+  state.sessionDistanceM = 0;
+  state.movingMs = 0;
+  state.headland = false;
+  state.gpsReady = false;
+}
+
+function syncActive(): void {
+  const f = activeField();
+  if (!f) return;
+  f.path = state.path;
+  f.boundary = state.boundary;
+  f.boundaryClosed = state.boundaryClosed;
+  f.pointA = state.pointA ? { ...state.pointA } : null;
+  f.ab = state.ab
+    ? { ax: state.ab.ax, ay: state.ab.ay, bx: state.ab.bx, by: state.ab.by, nudge: state.ab.nudge }
+    : null;
+  f.acresM2 = cuttingM2();
+  f.coveredB64 = packCells(state.covered);
+  f.pose = { x: state.x, y: state.y, heading: state.heading };
+  f.updated = Date.now();
+}
+
+function persist(): void {
+  syncActive();
+  const data: Persisted = {
+    v: 1,
+    units: state.units,
+    widthM: state.widthM,
+    overlapPct: state.overlapPct,
+    overlapM: state.overlapM,
+    offsetM: state.offsetM,
+    job: state.job,
+    countHeadlands: state.countHeadlands,
+    activeFieldId: state.activeFieldId,
+    jobIds: state.jobIds,
+    paceMps: state.paceMps,
+    fields: state.fields,
+    sessions: state.sessions,
+  };
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    const slim: Persisted = {
+      ...data,
+      fields: state.fields.map((f) => ({ ...f, coveredB64: "" })),
+    };
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+    } catch {
+      /* storage full — keep working in memory */
+    }
+  }
+}
+
+function schedulePersist(): void {
+  if (persistTimer) return;
+  persistTimer = window.setTimeout(() => {
+    persistTimer = 0;
+    persist();
+  }, 2500);
+}
+
+function applyPersisted(data: Persisted): void {
+  state.units = data.units === "metric" ? "metric" : "us";
+  state.widthM = Number.isFinite(data.widthM) && data.widthM > 0.4 ? data.widthM : 9 * M_PER_FT;
+  if (Number.isFinite(data.overlapM) && (data.overlapM as number) >= 0) {
+    rememberOverlap(data.overlapM as number);
+  } else {
+    const pct = Number.isFinite(data.overlapPct) ? data.overlapPct : 0;
+    rememberOverlap(state.widthM * Math.max(0, pct / 100));
+  }
+  state.offsetM = Number.isFinite(data.offsetM) ? data.offsetM : 0;
+  state.job = data.job ?? "mow";
+  state.countHeadlands = Boolean(data.countHeadlands);
+  state.fields = Array.isArray(data.fields) ? data.fields : [];
+  state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+  state.jobIds = Array.isArray(data.jobIds)
+    ? data.jobIds.filter((id) => state.fields.some((f) => f.id === id))
+    : [];
+  state.paceMps = Number.isFinite(data.paceMps) && (data.paceMps as number) > 0 ? (data.paceMps as number) : 0;
+  state.acreScale = acreScale(state.widthM);
+  const wanted = data.activeFieldId;
+  const f = state.fields.find((x) => x.id === wanted) ?? state.fields[0];
+  if (f) loadField(f);
+}
+
+function nextFieldName(): string {
+  const n = state.fields.filter((f) => !f.sim).length + 1;
+  return "Field " + n;
+}
+
+function makePractice(): FieldRec {
+  const boundary: XY[] = [
+    { x: -HALF_W, y: -HALF_L },
+    { x: HALF_W, y: -HALF_L },
+    { x: HALF_W, y: HALF_L },
+    { x: -HALF_W, y: HALF_L },
+  ];
+  return {
+    id: uid(),
+    name: "Practice field",
+    sim: true,
+    created: Date.now(),
+    updated: Date.now(),
+    origin: PRACTICE_ORIGIN,
+    boundary,
+    boundaryClosed: true,
+    pointA: null,
+    ab: null,
+    path: [],
+    coveredB64: "",
+    acresM2: 0,
+    pose: { x: HALF_W - 9 * M_PER_FT, y: -HALF_L + 8, heading: 0 },
+  };
+}
+
+function makeRealField(): FieldRec {
+  return {
+    id: uid(),
+    name: nextFieldName(),
+    sim: false,
+    created: Date.now(),
+    updated: Date.now(),
+    origin: null,
+    boundary: [],
+    boundaryClosed: false,
+    pointA: null,
+    ab: null,
+    path: [],
+    coveredB64: "",
+    acresM2: 0,
+    pose: null,
+  };
+}
+
+function implementPoint(x: number, y: number, heading: number): XY {
+  const o = state.offsetM;
+  return { x: x + Math.cos(heading) * o, y: y - Math.sin(heading) * o };
+}
+
+function here(): XY {
+  return implementPoint(state.x, state.y, state.heading);
+}
+
+function updateHeadland(): void {
+  if (!state.ab || state.countHeadlands || !state.running) {
+    state.headland = false;
+    return;
+  }
+  const abH = Math.atan2(state.ab.ux, state.ab.uy);
+  const d1 = Math.abs(wrapAngle(state.heading - abH));
+  const d2 = Math.abs(wrapAngle(state.heading - (abH + Math.PI)));
+  state.headland = Math.min(d1, d2) > 0.6;
+}
+
+function noteMotion(dtMs: number, from: XY | null, to: XY): void {
+  if (!from) return;
+  const d = Math.hypot(to.x - from.x, to.y - from.y);
+  if (d < 0.05 || d > 80) return;
+  state.sessionDistanceM += d;
+  if (state.speedMps > 0.35) state.movingMs += dtMs;
+}
+
+function pointCount(): number {
+  let n = 0;
+  for (const stroke of state.path) n += stroke.length;
+  return n;
+}
+
+function paintTo(to: XY): void {
+  const from = state.lastPaint;
+  if (!from) {
+    state.lastPaint = { ...to };
+    return;
+  }
+  const blocked =
+    !state.recording ||
+    state.headland ||
+    !state.running ||
+    (state.accuracyM > 30 && state.source === "gps");
+  if (blocked) {
+    state.lastPaint = { ...to };
+    state.recentStamp.clear();
+    return;
+  }
+  const dist = Math.hypot(to.x - from.x, to.y - from.y);
+  if (dist < 0.8) return;
+  if (dist > 25) {
+    state.lastPaint = { ...to };
+    return;
+  }
+  state.lastPaint = { ...to };
+  let stroke = state.path[state.path.length - 1];
+  if (!stroke) {
+    stroke = [];
+    state.path.push(stroke);
+  }
+  if (stroke.length === 0) {
+    stroke.push({ ...from });
+  } else {
+    const prev = stroke[stroke.length - 1];
+    if (Math.hypot(prev.x - from.x, prev.y - from.y) > 2.5) {
+      stroke = [{ ...from }];
+      state.path.push(stroke);
+    }
+  }
+  stroke.push({ ...to });
+  while (pointCount() > 9000 && state.path.length > 1) state.path.shift();
+  const hit = stampSwath(
+    state.covered,
+    state.overlapKeys,
+    from.x,
+    from.y,
+    to.x,
+    to.y,
+    state.widthM / 2,
+    state.recentStamp,
+  );
+  state.sessionNew += hit.added;
+  state.sessionOverlap += hit.overlap;
+}
+
+function onPose(
+  raw: XY,
+  heading: number | null,
+  speedIn: number | null,
+  accuracyM: number,
+  t: number,
+  elapsedMs?: number,
+): void {
+  const prevGuided = state.hasFix ? here() : null;
+  const prevRaw = state.hasFix ? { x: state.x, y: state.y } : null;
+  const dt = elapsedMs != null ? elapsedMs : state.lastMoveAt ? t - state.lastMoveAt : 0;
+  const sinceReal = lastRealFixAt ? t - lastRealFixAt : 0;
+  const coastWasRolling =
+    state.source === "gps" &&
+    sinceReal >= 80 &&
+    sinceReal <= 2200 &&
+    state.speedMps >= 0.45 &&
+    state.speedMps <= 8 &&
+    state.accuracyM <= 25;
+  if (heading != null && Number.isFinite(heading)) {
+    if (state.source === "practice" || !state.hasFix) state.heading = heading;
+    else state.heading = wrapAngle(state.heading + wrapAngle(heading - state.heading) * 0.45);
+  }
+  let speedMps = speedIn != null && speedIn >= 0 ? speedIn : state.speedMps;
+  if ((speedIn == null || speedIn < 0) && state.source === "gps" && lastRealFixAt && sinceReal > 200) {
+    speedMps = Math.hypot(raw.x - lastRealX, raw.y - lastRealY) / (sinceReal / 1000);
+  } else if ((speedIn == null || speedIn < 0) && prevRaw && dt > 200) {
+    speedMps = Math.hypot(raw.x - prevRaw.x, raw.y - prevRaw.y) / (dt / 1000);
+  }
+  const rejoining = snapFix && state.source === "gps";
+  if (!rejoining && state.source === "gps" && lastRealFixAt) {
+    const jump = Math.hypot(raw.x - lastRealX, raw.y - lastRealY);
+    const allow = Math.max(8, speedMps * Math.max(sinceReal / 1000, 1) + 12);
+    if (jump > allow) return;
+  } else if (!rejoining && state.source === "gps" && prevRaw) {
+    const jump = Math.hypot(raw.x - prevRaw.x, raw.y - prevRaw.y);
+    const allow = Math.max(8, speedMps * Math.max(dt / 1000, 1) + 12);
+    if (jump > allow) return;
+  }
+  state.lastMoveAt = t;
+  state.x = raw.x;
+  state.y = raw.y;
+  state.speedMps = speedMps;
+  if (speedMps > 0.5 && speedMps < 9) {
+    state.paceMps = state.paceMps > 0 ? state.paceMps * 0.92 + speedMps * 0.08 : speedMps;
+  }
+  state.accuracyM = accuracyM;
+  state.hasFix = true;
+  if (state.source === "gps") {
+    lastRealFixAt = t || Date.now();
+    lastRealX = raw.x;
+    lastRealY = raw.y;
+  }
+  const imp = here();
+  updateHeadland();
+  if (!rejoining && state.running && state.sessionStarted) noteMotion(coastWasRolling ? 0 : dt, prevGuided, imp);
+  if (!rejoining && state.boundaryMode && state.running) {
+    const last = state.boundary[state.boundary.length - 1];
+    if (!last || Math.hypot(imp.x - last.x, imp.y - last.y) > 4) {
+      state.boundary.push({ ...imp });
+      state.boundaryClosed = false;
+    }
+  }
+  const canPaint =
+    state.running &&
+    (state.source === "practice" || state.gpsReady) &&
+    (state.source === "practice" || speedMps > 0.35);
+  if (rejoining) {
+    state.lastPaint = { ...imp };
+    snapFix = false;
+    holdCoast = false;
+  } else if (canPaint) paintTo(imp);
+  else state.lastPaint = { ...imp };
+  if (state.source === "gps") state.gpsReady = true;
+  schedulePersist();
+  emitSoon();
+}
+
+function stopGps(): void {
+  if (watchId && typeof navigator !== "undefined" && navigator.geolocation) {
+    navigator.geolocation.clearWatch(watchId);
+  }
+  watchId = 0;
+}
+
+function stopLoops(): void {
+  if (simRaf) cancelAnimationFrame(simRaf);
+  simRaf = 0;
+  if (coastRaf) cancelAnimationFrame(coastRaf);
+  coastRaf = 0;
+  coastLast = 0;
+  lastRealFixAt = 0;
+  snapFix = false;
+  holdCoast = false;
+  if (clockTimer) clearInterval(clockTimer);
+  clockTimer = 0;
+  stopGps();
+  void releaseWake();
+}
+
+async function holdWake(): Promise<void> {
+  try {
+    if ("wakeLock" in navigator) {
+      wakeLock = await navigator.wakeLock.request("screen");
+    }
+  } catch {
+    wakeLock = null;
+  }
+}
+
+async function releaseWake(): Promise<void> {
+  try {
+    await wakeLock?.release();
+  } catch {
+    /* already released */
+  }
+  wakeLock = null;
+}
+
+function beginSession(): void {
+  state.sessionStarted = Date.now();
+  state.pausedMs = 0;
+  state.pauseStarted = state.recording ? null : Date.now();
+  state.movingMs = 0;
+  state.sessionDistanceM = 0;
+  state.sessionNew = 0;
+  state.sessionOverlap = 0;
+  state.overlapKeys = new Set();
+  state.recentStamp.clear();
+  state.lastMoveAt = Date.now();
+  state.gpsReady = state.source === "practice";
+  state.lastPaint = state.hasFix ? here() : null;
+}
+
+function startClock(): void {
+  if (clockTimer) clearInterval(clockTimer);
+  clockTimer = window.setInterval(() => {
+    if (state.running) emitSoon();
+  }, 1000);
+  void holdWake();
+}
+
+function abHeading(): number {
+  if (!state.ab) return 0;
+  return Math.atan2(state.ab.ux, state.ab.uy);
+}
+
+function steerTo(desired: number, crossErr: number, _speed: number, travel: number): number {
+  const headingErr = wrapAngle(desired - state.heading);
+  const align = Math.max(0, 1 - Math.abs(headingErr) / 0.9);
+  const crossCmd = align * Math.max(-0.22, Math.min(0.22, travel * crossErr * 0.12));
+  return Math.max(-1, Math.min(1, headingErr * 4 + crossCmd));
+}
+
+function boundaryEnds(): { min: number; max: number } | null {
+  if (!state.ab || state.boundary.length < 2) return null;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const p of state.boundary) {
+    const a = alongTrack(state.ab, p);
+    if (a < min) min = a;
+    if (a > max) max = a;
+  }
+  if (!Number.isFinite(min)) return null;
+  return { min, max };
+}
+
+function stepAuto(speed: number): number {
+  const p = here();
+  if (!state.pointA && state.hasFix) {
+    state.pointA = { x: p.x, y: p.y };
+    say("A is set. Driving the reference pass.");
+  }
+  if (!state.ab) {
+    const a = state.pointA;
+    if (a && Math.hypot(p.x - a.x, p.y - a.y) > 36) {
+      const made = makeAb(a, p, 0);
+      if (made) {
+        state.ab = made;
+        state.autoPass = 0;
+        state.autoForward = true;
+        say("B is set. Parallel lines are up.");
+      }
+    }
+    return steerTo(0, 0, speed, 1);
+  }
+  const abH = abHeading();
+  const along = alongTrack(state.ab, p);
+  const cross = crossTrack(state.ab, p);
+  const ends = boundaryEnds();
+  const min = ends?.min ?? -20;
+  const max = ends?.max ?? 90;
+  const margin = 8;
+  const inEnd =
+    (state.autoForward && along > max - margin) || (!state.autoForward && along < min + margin);
+  if (inEnd && !state.autoLatch) {
+    state.autoForward = !state.autoForward;
+    state.autoPass += 1;
+    state.autoLatch = true;
+  } else if (!inEnd && along > min + margin + 12 && along < max - margin - 12) {
+    state.autoLatch = false;
+  }
+  const targetCross = state.autoPass * spacingM();
+  if (state.autoPass > 5) {
+    state.auto = false;
+    say("Demo finished. Steer it yourself, or run the demo again.");
+    return 0;
+  }
+  const desired = state.autoForward ? abH : wrapAngle(abH + Math.PI);
+  return steerTo(desired, cross - targetCross, speed, state.autoForward ? 1 : -1);
+}
+
+function stepSim(dt: number): void {
+  const rate = state.auto ? 16 : 1;
+  let left = Math.min(dt, 0.05) * rate;
+  while (left > 0.0001) {
+    const simDt = Math.min(0.04, left);
+    left -= simDt;
+    const mph = 2.2 + state.simThrottle * 5.8;
+    const speed = mph * 0.44704;
+    let steer = state.simSteer;
+    if (state.auto) steer = stepAuto(speed);
+    const heading = wrapAngle(state.heading + steer * 1.15 * simDt);
+    const move = speed * (Math.abs(steer) > 0.8 ? 0.35 : 1);
+    const nx = state.x + Math.sin(heading) * move * simDt;
+    const ny = state.y + Math.cos(heading) * move * simDt;
+    onPose({ x: nx, y: ny }, heading, speed, 0.4, Date.now(), simDt * 1000);
+  }
+}
+
+function coastStep(dt: number): void {
+  if (holdCoast) return;
+  if (state.source !== "gps" || !state.running || !state.hasFix) return;
+  if (state.accuracyM > 25) return;
+  if (state.speedMps < 0.45 || state.speedMps > 8) return;
+  const since = Date.now() - lastRealFixAt;
+  if (since < 80 || since > 2200) return;
+  const move = state.speedMps * dt;
+  const prev = here();
+  state.x += Math.sin(state.heading) * move;
+  state.y += Math.cos(state.heading) * move;
+  const imp = here();
+  updateHeadland();
+  if (state.sessionStarted) noteMotion(dt * 1000, prev, imp);
+  if (state.gpsReady) paintTo(imp);
+  emitSoon();
+}
+
+function coastFrame(now: number): void {
+  const dt = coastLast ? Math.min(0.05, (now - coastLast) / 1000) : 0.016;
+  coastLast = now;
+  if (!document.hidden) coastStep(dt);
+  coastRaf = requestAnimationFrame(coastFrame);
+}
+
+function startCoast(): void {
+  if (coastRaf) return;
+  coastLast = 0;
+  coastRaf = requestAnimationFrame(coastFrame);
+}
+
+function simFrame(now: number): void {
+  const dt = simLast ? Math.min(0.05, (now - simLast) / 1000) : 0.016;
+  simLast = now;
+  if (!document.hidden && state.running && state.source === "practice") stepSim(dt);
+  simRaf = requestAnimationFrame(simFrame);
+}
+
+function armGpsWatch(): void {
+  if (typeof navigator === "undefined" || !navigator.geolocation) return;
+  stopGps();
+  watchId = navigator.geolocation.watchPosition(onGps, onGpsError, {
+    enableHighAccuracy: true,
+    maximumAge: 0,
+    timeout: 20000,
+  });
+  startCoast();
+}
+
+function onGps(pos: GeolocationPosition): void {
+  const c = pos.coords;
+  const field = activeField();
+  if (!field || field.sim) return;
+  if (!field.origin) {
+    field.origin = { lng: c.longitude, lat: c.latitude };
+    state.x = 0;
+    state.y = 0;
+    state.hasFix = false;
+    state.lastPaint = null;
+  }
+  const local = toLocal(field.origin, c.longitude, c.latitude);
+  const speed = c.speed != null && c.speed >= 0 ? c.speed : null;
+  let heading: number | null = null;
+  if (c.heading != null && !Number.isNaN(c.heading) && (speed ?? 1) > 0.4) {
+    heading = (c.heading * Math.PI) / 180;
+  }
+  state.gpsStatus = "fix";
+  onPose(local, heading, speed, c.accuracy ?? 20, pos.timestamp || Date.now());
+}
+
+function onGpsError(err: GeolocationPositionError): void {
+  state.gpsStatus = err.code === 1 ? "denied" : "unavailable";
+  say(
+    err.code === 1
+      ? "Location is blocked. Allow GPS, or use Practice drive."
+      : "No GPS fix yet. Step outside, or use Practice drive.",
+  );
+  emitNow();
+}
+
+export type Scene = {
+  x: number;
+  y: number;
+  heading: number;
+  path: XY[][];
+  boundary: XY[];
+  boundaryClosed: boolean;
+  ab: AbLine | null;
+  pointA: XY | null;
+  widthM: number;
+  spacing: number;
+  origin: LngLat | null;
+  hasFix: boolean;
+  outlines: XY[][];
+};
+
+const scene: Scene = {
+  x: 0,
+  y: 0,
+  heading: 0,
+  path: [],
+  boundary: [],
+  boundaryClosed: false,
+  ab: null,
+  pointA: null,
+  widthM: 3,
+  spacing: 3,
+  origin: null,
+  hasFix: false,
+  outlines: [],
+};
+
+export const engine = {
+  subscribe(cb: () => void): () => void {
+    listeners.add(cb);
+    return () => listeners.delete(cb);
+  },
+  snap(): Snap {
+    if (!dirty && cached) return cached;
+    cached = buildSnap();
+    dirty = false;
+    return cached;
+  },
+  scene(): Scene {
+    const p = here();
+    scene.x = p.x;
+    scene.y = p.y;
+    scene.heading = state.heading;
+    scene.path = state.path;
+    scene.boundary = state.boundary;
+    scene.boundaryClosed = state.boundaryClosed;
+    scene.ab = state.ab;
+    scene.pointA = state.pointA;
+    scene.widthM = state.widthM;
+    scene.spacing = spacingM();
+    scene.origin = activeField()?.origin ?? null;
+    scene.hasFix = state.hasFix;
+    scene.outlines = jobOutlines();
+    return scene;
+  },
+  boot(): void {
+    if (state.booted) return;
+    state.booted = true;
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) applyPersisted(JSON.parse(raw) as Persisted);
+    } catch {
+      /* ignore broken backup */
+    }
+    const onVis = () => {
+      if (!state.running) return;
+      if (document.visibilityState === "hidden") {
+        if (state.source === "gps") holdCoast = true;
+        return;
+      }
+      void holdWake();
+      if (state.source !== "gps") return;
+      const gapMs = lastRealFixAt ? Date.now() - lastRealFixAt : 0;
+      snapFix = true;
+      holdCoast = true;
+      armGpsWatch();
+      if (gapMs > 3000) say("Screen was off. That stretch was not counted.");
+    };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pagehide", () => persist());
+    emitNow();
+  },
+  setUnits(units: Units): void {
+    state.units = units;
+    persist();
+    emitNow();
+  },
+  setWidthFt(ft: number): void {
+    const next = Math.min(80, Math.max(2, ft));
+    state.widthM = next * M_PER_FT;
+    rememberOverlap(state.overlapM);
+    if (state.covered.size === 0) state.acreScale = acreScale(state.widthM);
+    persist();
+    emitNow();
+  },
+  setOverlapFt(ft: number): void {
+    rememberOverlap(ft * M_PER_FT);
+    persist();
+    emitNow();
+  },
+  setOffsetFt(ft: number): void {
+    state.offsetM = Math.max(-20, Math.min(20, ft)) * M_PER_FT;
+    persist();
+    emitNow();
+  },
+  setJob(job: Job): void {
+    state.job = job;
+    persist();
+    emitNow();
+  },
+  setCountHeadlands(on: boolean): void {
+    state.countHeadlands = on;
+    updateHeadland();
+    persist();
+    emitNow();
+  },
+  setSteer(v: number): void {
+    state.auto = false;
+    state.simSteer = Math.max(-1, Math.min(1, v));
+  },
+  bumpThrottle(dir: number): void {
+    state.simThrottle = Math.max(0, Math.min(1, state.simThrottle + dir * 0.12));
+    emitSoon();
+  },
+  startPractice(): void {
+    stopLoops();
+    let f = state.fields.find((x) => x.sim);
+    if (!f) {
+      f = makePractice();
+      state.fields.unshift(f);
+    }
+    loadField(f);
+    if (f.sim) f.origin = { ...PRACTICE_ORIGIN };
+    state.source = "practice";
+    state.running = true;
+    state.recording = true;
+    state.gpsStatus = "idle";
+    state.auto = false;
+    state.simSteer = 0;
+    beginSession();
+    simLast = 0;
+    simRaf = requestAnimationFrame(simFrame);
+    startClock();
+    say("Practice field. Line up, tap Set A, drive straight, tap Set B.");
+    persist();
+  },
+  startGps(fieldId?: string): void {
+    stopLoops();
+    let f = fieldId ? state.fields.find((x) => x.id === fieldId && !x.sim) : undefined;
+    if (!f) f = preferredRealField();
+    if (!f) {
+      f = makeRealField();
+      state.fields.unshift(f);
+    }
+    if (f.sim) return;
+    loadField(f);
+    state.source = "gps";
+    state.running = true;
+    state.recording = true;
+    state.auto = false;
+    state.gpsStatus = "searching";
+    beginSession();
+    startClock();
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      state.gpsStatus = "unavailable";
+      say("This phone has no GPS. Use Practice drive to learn the lightbar.");
+      emitNow();
+      return;
+    }
+    watchId = 0;
+    armGpsWatch();
+    say(state.ab ? "Guidance restored. Follow the lightbar." : "GPS on. Tap Set A when you are lined up.");
+    persist();
+  },
+  toggleAuto(): void {
+    if (state.source !== "practice" || !state.running) return;
+    state.auto = !state.auto;
+    if (state.auto) {
+      if (activeField()?.sim) {
+        state.x = HALF_W - state.widthM;
+        state.y = -HALF_L + 8;
+        state.heading = 0;
+        state.pointA = null;
+        state.ab = null;
+        state.headland = false;
+        state.lastPaint = here();
+      }
+      state.autoPass = 0;
+      state.autoForward = true;
+      state.autoLatch = false;
+      state.simSteer = 0;
+      say("Demo is driving. It sets A and B, then paints parallel passes.");
+    } else {
+      say("Demo stopped. The wheel is yours.");
+    }
+    emitNow();
+  },
+  setA(): void {
+    if (!state.hasFix) {
+      say("Waiting for a position.");
+      return;
+    }
+    const p = here();
+    state.pointA = { x: p.x, y: p.y };
+    state.ab = null;
+    say("A is set. Drive straight at least 40 ft, then tap Set B.");
+    persist();
+    emitNow();
+  },
+  setB(): void {
+    if (!state.pointA || !state.hasFix) {
+      say("Set A first.");
+      return;
+    }
+    const p = here();
+    const dist = Math.hypot(p.x - state.pointA.x, p.y - state.pointA.y);
+    if (dist < MIN_AB_M) {
+      say("Too short. Drive a bit farther along the first pass.");
+      return;
+    }
+    const made = makeAb(state.pointA, p, 0);
+    if (!made) {
+      say("Could not set that line. Drive a little farther.");
+      return;
+    }
+    state.ab = made;
+    say("Line is set. Each pass is one mower width over.");
+    persist();
+    emitNow();
+  },
+  setAPlus(): void {
+    if (!state.pointA || !state.hasFix) {
+      say("Set A first.");
+      return;
+    }
+    const ahead = {
+      x: state.pointA.x + Math.sin(state.heading) * 40,
+      y: state.pointA.y + Math.cos(state.heading) * 40,
+    };
+    const made = makeAb(state.pointA, ahead, 0);
+    if (!made) return;
+    state.ab = made;
+    say("A+ line uses your current heading.");
+    persist();
+    emitNow();
+  },
+  resetAb(): void {
+    state.ab = null;
+    state.pointA = null;
+    state.headland = false;
+    say("Guidance cleared. Coverage stays.");
+    persist();
+    emitNow();
+  },
+  nudge(dir: -1 | 1): void {
+    if (!state.ab) {
+      say("Set a line before nudging it.");
+      return;
+    }
+    const step = state.units === "us" ? 0.5 * M_PER_FT : 0.1;
+    state.ab = { ...state.ab, nudge: state.ab.nudge - dir * step };
+    say(dir < 0 ? "Line nudged left." : "Line nudged right.");
+    persist();
+    emitNow();
+  },
+  toggleRecording(): void {
+    state.recording = !state.recording;
+    if (!state.recording) state.pauseStarted = Date.now();
+    else if (state.pauseStarted) {
+      state.pausedMs += Date.now() - state.pauseStarted;
+      state.pauseStarted = null;
+    }
+    say(state.recording ? "Coverage is painting again." : "Coverage paused. Guidance stays on.");
+    emitNow();
+  },
+  toggleBoundary(): void {
+    state.boundaryMode = !state.boundaryMode;
+    if (state.boundaryMode) {
+      say("Boundary on. Drive the edge. Close it when you get back.");
+    } else {
+      say("Boundary paused.");
+    }
+    emitNow();
+  },
+  closeBoundary(): void {
+    if (state.boundary.length < 3) {
+      say("Need more of the edge before it can close.");
+      return;
+    }
+    state.boundaryClosed = true;
+    state.boundaryMode = false;
+    const m2 = polygonArea(state.boundary);
+    const nice = areaOf(m2, state.units);
+    say("Field is " + nice.value.toFixed(2) + " " + nice.unit + ".");
+    persist();
+    emitNow();
+  },
+  clearBoundary(): void {
+    state.boundary = [];
+    state.boundaryClosed = false;
+    state.boundaryMode = false;
+    persist();
+    emitNow();
+  },
+  newCutting(): void {
+    state.covered = new Set();
+    state.path = [];
+    state.lastPaint = state.hasFix ? here() : null;
+    state.sessionNew = 0;
+    state.sessionOverlap = 0;
+    state.overlapKeys = new Set();
+    state.recentStamp.clear();
+    state.acreScale = acreScale(state.widthM);
+    say("Map cleared for the next cutting. The AB line stays.");
+    persist();
+    emitNow();
+  },
+  rename(name: string): void {
+    const f = activeField();
+    if (!f) return;
+    f.name = name.trim().slice(0, 40) || f.name;
+    persist();
+    emitNow();
+  },
+  renameField(id: string, name: string): void {
+    const f = state.fields.find((x) => x.id === id);
+    if (!f) return;
+    f.name = name.trim().slice(0, 40) || f.name;
+    for (const s of state.sessions) if (s.fieldId === id) s.fieldName = f.name;
+    persist();
+    emitNow();
+  },
+  addPlannedField(name: string, origin: LngLat, ring: XY[]): string | null {
+    if (!origin || ring.length < 3) return null;
+    const f = makeRealField();
+    f.name = name.trim().slice(0, 40) || nextFieldName();
+    f.origin = { lng: origin.lng, lat: origin.lat };
+    f.boundary = ring.map((p) => ({ x: p.x, y: p.y }));
+    f.boundaryClosed = true;
+    f.updated = Date.now();
+    state.fields.unshift(f);
+    if (!state.jobIds.includes(f.id)) state.jobIds.push(f.id);
+    say(f.name + " is in the job. Outline the next field, or go back.");
+    persist();
+    emitNow();
+    return f.id;
+  },
+  toggleJobField(id: string): void {
+    const f = state.fields.find((x) => x.id === id && !x.sim);
+    if (!f) return;
+    if (state.jobIds.includes(id)) state.jobIds = state.jobIds.filter((x) => x !== id);
+    else state.jobIds.push(id);
+    persist();
+    emitNow();
+  },
+  deleteField(id: string): void {
+    if (state.running && state.activeFieldId === id) return;
+    state.fields = state.fields.filter((f) => f.id !== id);
+    state.jobIds = state.jobIds.filter((x) => x !== id);
+    if (state.activeFieldId === id) {
+      state.activeFieldId = state.fields[0]?.id ?? null;
+      const next = activeField();
+      if (next) loadField(next);
+    }
+    persist();
+    emitNow();
+  },
+  endSession(): SessionRec | null {
+    const ran = state.sessionDistanceM > 8 || state.sessionNew > 0;
+    let rec: SessionRec | null = null;
+    if (ran && state.sessionStarted && state.activeFieldId) {
+      const seconds = buildSnap().elapsedSec;
+      const avg = state.movingMs > 500 ? state.sessionDistanceM / (state.movingMs / 1000) : 0;
+      rec = {
+        id: uid(),
+        fieldId: state.activeFieldId,
+        fieldName: activeField()?.name ?? "Field",
+        job: state.job,
+        started: state.sessionStarted,
+        seconds,
+        acresM2: sessionM2(),
+        overlapM2: overlapSessionM2(),
+        distanceM: state.sessionDistanceM,
+        avgMps: avg,
+      };
+      state.sessions.unshift(rec);
+      if (state.sessions.length > 300) state.sessions.length = 300;
+    }
+    state.running = false;
+    state.auto = false;
+    state.boundaryMode = false;
+    state.recording = true;
+    state.sessionStarted = null;
+    state.pauseStarted = null;
+    stopLoops();
+    persist();
+    emitNow();
+    return rec;
+  },
+  eraseAll(): void {
+    if (state.running) this.endSession();
+    const fresh = blankLive();
+    fresh.booted = true;
+    Object.assign(state, fresh);
+    state.covered = new Set();
+    state.overlapKeys = new Set();
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+    emitNow();
+  },
+  exportBackup(): string {
+    syncActive();
+    const data: Persisted = {
+      v: 1,
+      units: state.units,
+      widthM: state.widthM,
+      overlapPct: state.overlapPct,
+      overlapM: state.overlapM,
+      offsetM: state.offsetM,
+      job: state.job,
+      countHeadlands: state.countHeadlands,
+      activeFieldId: state.activeFieldId,
+      fields: state.fields,
+      sessions: state.sessions,
+    };
+    return JSON.stringify(data);
+  },
+  importBackup(raw: string): boolean {
+    try {
+      const data = JSON.parse(raw) as Persisted;
+      if (!data || data.v !== 1 || !Array.isArray(data.fields)) return false;
+      if (state.running) this.endSession();
+      applyPersisted(data);
+      persist();
+      emitNow();
+      return true;
+    } catch {
+      return false;
+    }
+  },
+};
