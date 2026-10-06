@@ -37,6 +37,10 @@ After the first load, the app shell works with no account and no network. The ph
 
 **Draw field on satellite** loads Esri and Maxar satellite photos so you can outline the field. That needs a network connection while the photos load. A complicated shape can be several fields. Tap **Add field** after each piece. The acres add together. The outlines and the acres are saved on the phone. The photos are satellite imagery. Hay Left does not use a Google account. Cutting still measures the GPS path. The outlines are only the known field size.
 
+## Try it from another computer
+
+The current copy is at https://hay-left.netlify.app. Open that address in the phone browser. It is a secure page, so location can be shared. Add it to the home screen the same way as a local copy.
+
 ## Desktop check
 
 From this folder:
