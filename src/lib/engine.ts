@@ -96,6 +96,8 @@ export type Snap = {
   fieldName: string | null;
   fieldId: string | null;
   fieldSim: boolean;
+  /** Screen wake lock. "failed" means the phone may still sleep. */
+  wake: "off" | "awake" | "failed";
   auto: boolean;
   headland: boolean;
   continueName: string | null;
@@ -207,6 +209,7 @@ type Live = {
   lastPaint: XY | null;
   gpsReady: boolean;
   lastMoveAt: number;
+  wake: "off" | "awake" | "failed";
 };
 
 function uid(): string {
@@ -266,6 +269,7 @@ function blankLive(): Live {
     lastPaint: null,
     gpsReady: false,
     lastMoveAt: 0,
+    wake: "off",
   };
 }
 
@@ -281,6 +285,7 @@ let coastLast = 0;
 let lastRealFixAt = 0;
 let lastRealX = 0;
 let lastRealY = 0;
+let lastLngLat: { lng: number; lat: number; accuracy: number; at: number } | null = null;
 let snapFix = false;
 let holdCoast = false;
 let clockTimer = 0;
@@ -288,6 +293,14 @@ let persistTimer = 0;
 let watchId = 0;
 let msgTimer = 0;
 let wakeLock: WakeLockSentinel | null = null;
+let droppingWake = false;
+let wakePending = false;
+let lastWakeTry = 0;
+let lastMediaKick = 0;
+let wakeVideo: HTMLVideoElement | null = null;
+let wakeAudio: HTMLAudioElement | null = null;
+/** Field visits stashed while switching. End commits them; a switch does not finish the job. */
+let pendingVisits: SessionRec[] = [];
 
 function spacingM(): number {
   const overlap = Math.min(state.widthM * 0.45, Math.max(0, state.overlapM));
@@ -514,6 +527,7 @@ function buildSnap(): Snap {
     fieldName: activeField()?.name ?? null,
     fieldId: state.activeFieldId,
     fieldSim: activeField()?.sim ?? false,
+    wake: state.wake,
     auto: state.auto,
     headland: state.headland,
     continueName: recent?.name ?? null,
@@ -894,23 +908,123 @@ function stopLoops(): void {
   void releaseWake();
 }
 
-async function holdWake(): Promise<void> {
-  try {
-    if ("wakeLock" in navigator) {
-      wakeLock = await navigator.wakeLock.request("screen");
-    }
-  } catch {
-    wakeLock = null;
+function mediaPlaying(): boolean {
+  const videoOn = Boolean(wakeVideo && !wakeVideo.paused && !wakeVideo.ended);
+  const audioOn = Boolean(wakeAudio && !wakeAudio.paused && !wakeAudio.ended);
+  return videoOn || audioOn;
+}
+
+function kickWakeMedia(): void {
+  if (droppingWake || !state.running) return;
+  const now = Date.now();
+  if (now - lastMediaKick < 1000) return;
+  lastMediaKick = now;
+  startWakeMedia();
+}
+
+function ensureWakeMedia(): void {
+  if (typeof document === "undefined") return;
+  if (!wakeVideo) {
+    const video = document.createElement("video");
+    video.src = "/keepawake.mp4";
+    video.muted = true;
+    video.defaultMuted = true;
+    video.loop = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    video.setAttribute("playsinline", "true");
+    video.setAttribute("webkit-playsinline", "true");
+    video.setAttribute("muted", "");
+    video.setAttribute("aria-hidden", "true");
+    video.style.cssText = "position:fixed;right:0;bottom:0;width:2px;height:2px;opacity:0.02;pointer-events:none;";
+    video.addEventListener("ended", kickWakeMedia);
+    video.addEventListener("pause", kickWakeMedia);
+    document.body.appendChild(video);
+    wakeVideo = video;
+  }
+  if (!wakeAudio) {
+    const audio = document.createElement("audio");
+    audio.src = "/silence.wav";
+    audio.loop = true;
+    audio.preload = "auto";
+    audio.volume = 0.04;
+    audio.setAttribute("playsinline", "true");
+    audio.setAttribute("aria-hidden", "true");
+    audio.addEventListener("ended", kickWakeMedia);
+    audio.addEventListener("pause", kickWakeMedia);
+    document.body.appendChild(audio);
+    wakeAudio = audio;
   }
 }
 
+/** play() has to run in the same tap as Start, before any await, or iOS will block it. */
+function startWakeMedia(): void {
+  ensureWakeMedia();
+  void wakeVideo?.play().catch(() => undefined);
+  void wakeAudio?.play().catch(() => undefined);
+}
+
+function stopWakeMedia(): void {
+  wakeVideo?.pause();
+  wakeAudio?.pause();
+}
+
+function onWakeRelease(): void {
+  wakeLock = null;
+  if (droppingWake || !state.running) return;
+  if (document.visibilityState !== "visible" || Date.now() - lastWakeTry < 400) {
+    state.wake = "failed";
+    emitNow();
+    return;
+  }
+  void acquireWakeLock();
+}
+
+async function acquireWakeLock(): Promise<void> {
+  if (typeof navigator === "undefined" || !("wakeLock" in navigator)) {
+    state.wake = "failed";
+    emitNow();
+    return;
+  }
+  if (wakeLock && !wakeLock.released) {
+    state.wake = "awake";
+    emitNow();
+    return;
+  }
+  if (wakePending) return;
+  wakePending = true;
+  lastWakeTry = Date.now();
+  try {
+    const lock = await navigator.wakeLock.request("screen");
+    wakeLock = lock;
+    lock.addEventListener("release", onWakeRelease);
+    state.wake = "awake";
+  } catch {
+    wakeLock = null;
+    state.wake = "failed";
+  } finally {
+    wakePending = false;
+  }
+  emitNow();
+}
+
+function holdWake(): void {
+  if (!state.running) return;
+  startWakeMedia();
+  void acquireWakeLock();
+}
+
 async function releaseWake(): Promise<void> {
+  droppingWake = true;
+  stopWakeMedia();
   try {
     await wakeLock?.release();
   } catch {
     /* already released */
   }
   wakeLock = null;
+  droppingWake = false;
+  state.wake = "off";
 }
 
 function beginSession(): void {
@@ -926,6 +1040,43 @@ function beginSession(): void {
   state.lastMoveAt = Date.now();
   state.gpsReady = state.source === "practice";
   state.lastPaint = state.hasFix ? here() : null;
+}
+
+function makeVisit(): SessionRec | null {
+  const ran = state.sessionDistanceM > 8 || state.sessionNew > 0;
+  if (!ran || !state.sessionStarted || !state.activeFieldId) return null;
+  let paused = state.pausedMs;
+  if (!state.recording && state.pauseStarted) paused += Date.now() - state.pauseStarted;
+  const seconds = state.sessionStarted ? Math.max(0, (Date.now() - state.sessionStarted - paused) / 1000) : 0;
+  const avg = state.movingMs > 500 ? state.sessionDistanceM / (state.movingMs / 1000) : 0;
+  return {
+    id: uid(),
+    fieldId: state.activeFieldId,
+    fieldName: activeField()?.name ?? "Field",
+    job: state.job,
+    started: state.sessionStarted,
+    seconds,
+    acresM2: sessionM2(),
+    overlapM2: overlapSessionM2(),
+    distanceM: state.sessionDistanceM,
+    avgMps: avg,
+  };
+}
+
+function commitVisits(current: SessionRec | null): void {
+  const all = current ? [...pendingVisits, current] : [...pendingVisits];
+  pendingVisits = [];
+  for (let i = all.length - 1; i >= 0; i--) state.sessions.unshift(all[i]);
+  if (state.sessions.length > 300) state.sessions.length = 300;
+}
+
+/** Next GPS fix is a fresh position in this field's frame, not a jump from the field we left. */
+function acceptNextFix(): void {
+  snapFix = true;
+  lastRealFixAt = 0;
+  holdCoast = false;
+  state.gpsReady = false;
+  state.lastPaint = null;
 }
 
 function startClock(): void {
@@ -1073,8 +1224,19 @@ function armGpsWatch(): void {
   startCoast();
 }
 
+/** The watch does not repeat a fix while the tractor is parked, so replay the last one in the new field. */
+function reuseLastFix(): void {
+  if (!lastLngLat || Date.now() - lastLngLat.at > 15000) return;
+  const field = activeField();
+  if (!field?.origin || field.sim) return;
+  const local = toLocal(field.origin, lastLngLat.lng, lastLngLat.lat);
+  state.gpsStatus = "fix";
+  onPose(local, null, 0, lastLngLat.accuracy, Date.now());
+}
+
 function onGps(pos: GeolocationPosition): void {
   const c = pos.coords;
+  lastLngLat = { lng: c.longitude, lat: c.latitude, accuracy: c.accuracy ?? 20, at: Date.now() };
   const field = activeField();
   if (!field || field.sim) return;
   if (!field.origin) {
@@ -1188,8 +1350,27 @@ export const engine = {
       if (gapMs > 3000) say("Screen was off. That stretch was not counted.");
     };
     document.addEventListener("visibilitychange", onVis);
+    // pointerup starts the silent video inside the finger-up gesture. click asks for the lock.
+    // A lock request started on pointerup can be rejected before click, so the lock waits for click.
+    const onPointerUp = () => {
+      if (!state.running) return;
+      if (state.wake === "awake" && mediaPlaying()) return;
+      startWakeMedia();
+    };
+    const onClick = () => {
+      if (!state.running) return;
+      if (state.wake === "awake" && mediaPlaying()) return;
+      holdWake();
+    };
+    document.addEventListener("pointerup", onPointerUp);
+    document.addEventListener("click", onClick);
     window.addEventListener("pagehide", () => persist());
+    ensureWakeMedia();
     emitNow();
+  },
+  /** Ask again for the screen lock and the silent keep-awake media. Call from a tap. */
+  keepAwake(): void {
+    holdWake();
   },
   setUnits(units: Units): void {
     state.units = units;
@@ -1234,6 +1415,7 @@ export const engine = {
     emitSoon();
   },
   startPractice(): void {
+    syncActive();
     stopLoops();
     let f = state.fields.find((x) => x.sim);
     if (!f) {
@@ -1256,7 +1438,6 @@ export const engine = {
     persist();
   },
   startGps(fieldId?: string): void {
-    stopLoops();
     let f = fieldId ? state.fields.find((x) => x.id === fieldId && !x.sim) : undefined;
     if (!f) f = preferredRealField();
     if (!f) {
@@ -1264,24 +1445,88 @@ export const engine = {
       state.fields.unshift(f);
     }
     if (f.sim) return;
+
+    const sameCut = state.running && state.source === "gps" && state.activeFieldId === f.id;
+    if (sameCut) {
+      state.recording = true;
+      state.boundaryMode = false;
+      if (state.pauseStarted) {
+        state.pausedMs += Date.now() - state.pauseStarted;
+        state.pauseStarted = null;
+      }
+      if (!watchId) armGpsWatch();
+      if (!clockTimer) startClock();
+      say("Continuing " + f.name + ".");
+      persist();
+      emitNow();
+      return;
+    }
+
+    if (state.running && state.activeFieldId && state.activeFieldId !== f.id) {
+      const leaving = makeVisit();
+      if (leaving) pendingVisits.push(leaving);
+    }
+    syncActive();
+
+    const watchAlive = state.running && state.source === "gps" && watchId !== 0;
+    if (!watchAlive) stopLoops();
+
+    if (!state.jobIds.includes(f.id)) state.jobIds.push(f.id);
     loadField(f);
     state.source = "gps";
     state.running = true;
     state.recording = true;
     state.auto = false;
+    state.boundaryMode = false;
     state.gpsStatus = "searching";
     beginSession();
-    startClock();
+    acceptNextFix();
+    if (!clockTimer) startClock();
+    else void holdWake();
     if (typeof navigator === "undefined" || !navigator.geolocation) {
       state.gpsStatus = "unavailable";
       say("This phone has no GPS. Use Practice drive to learn the lightbar.");
+      persist();
       emitNow();
       return;
     }
-    watchId = 0;
-    armGpsWatch();
-    say(state.ab ? "Guidance restored. Follow the lightbar." : "GPS on. Tap Set A when you are lined up.");
+    if (!watchId) armGpsWatch();
+    else reuseLastFix();
+    const continuing = f.acresM2 > 1 || f.coveredB64.length > 0 || f.path.some((stroke) => stroke.length > 0);
+    say(
+      continuing
+        ? "Continuing " + f.name + ". Coverage is still on the map."
+        : f.ab
+          ? "Starting " + f.name + ". Guidance restored."
+          : "Starting " + f.name + ". Tap Set A when you are lined up.",
+    );
     persist();
+    emitNow();
+  },
+  pauseField(): void {
+    if (!state.running) return;
+    state.boundaryMode = false;
+    if (state.recording) {
+      state.recording = false;
+      state.pauseStarted = Date.now();
+    }
+    syncActive();
+    persist();
+    say("Field paused. Pick the next one, or outline it.");
+    emitNow();
+  },
+  resumeCutting(): void {
+    if (!state.running) return;
+    if (!state.recording) {
+      state.recording = true;
+      if (state.pauseStarted) {
+        state.pausedMs += Date.now() - state.pauseStarted;
+        state.pauseStarted = null;
+      }
+    }
+    const name = activeField()?.name ?? "This field";
+    say(name + " — coverage is painting again.");
+    emitNow();
   },
   toggleAuto(): void {
     if (state.source !== "practice" || !state.running) return;
@@ -1477,26 +1722,9 @@ export const engine = {
     emitNow();
   },
   endSession(): SessionRec | null {
-    const ran = state.sessionDistanceM > 8 || state.sessionNew > 0;
-    let rec: SessionRec | null = null;
-    if (ran && state.sessionStarted && state.activeFieldId) {
-      const seconds = buildSnap().elapsedSec;
-      const avg = state.movingMs > 500 ? state.sessionDistanceM / (state.movingMs / 1000) : 0;
-      rec = {
-        id: uid(),
-        fieldId: state.activeFieldId,
-        fieldName: activeField()?.name ?? "Field",
-        job: state.job,
-        started: state.sessionStarted,
-        seconds,
-        acresM2: sessionM2(),
-        overlapM2: overlapSessionM2(),
-        distanceM: state.sessionDistanceM,
-        avgMps: avg,
-      };
-      state.sessions.unshift(rec);
-      if (state.sessions.length > 300) state.sessions.length = 300;
-    }
+    const current = makeVisit();
+    const shown = current ?? pendingVisits[pendingVisits.length - 1] ?? null;
+    commitVisits(current);
     state.running = false;
     state.auto = false;
     state.boundaryMode = false;
@@ -1506,7 +1734,7 @@ export const engine = {
     stopLoops();
     persist();
     emitNow();
-    return rec;
+    return shown;
   },
   eraseAll(): void {
     if (state.running) this.endSession();
@@ -1515,6 +1743,7 @@ export const engine = {
     Object.assign(state, fresh);
     state.covered = new Set();
     state.overlapKeys = new Set();
+    pendingVisits = [];
     try {
       localStorage.removeItem(STORAGE_KEY);
     } catch {
@@ -1534,6 +1763,8 @@ export const engine = {
       job: state.job,
       countHeadlands: state.countHeadlands,
       activeFieldId: state.activeFieldId,
+      jobIds: state.jobIds,
+      paceMps: state.paceMps,
       fields: state.fields,
       sessions: state.sessions,
     };

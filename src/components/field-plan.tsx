@@ -92,7 +92,15 @@ function leftLabel(sec: number | null): string {
   return m + " min";
 }
 
-export function FieldPlan({ snap, onBack }: { snap: Snap; onBack: () => void }) {
+export function FieldPlan({
+  snap,
+  onBack,
+  onCut,
+}: {
+  snap: Snap;
+  onBack: () => void;
+  onCut?: (id: string) => void;
+}) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const centerRef = useRef<LngLat>(snap.rings.find((r) => r.origin)?.origin ?? { lng: -83.2199, lat: 36.34876 });
@@ -103,6 +111,7 @@ export function FieldPlan({ snap, onBack }: { snap: Snap; onBack: () => void }) 
   const [corners, setCorners] = useState<LngLat[]>([]);
   const [name, setName] = useState("");
   const [note, setNote] = useState("Drag the photo. Tap a corner of the field.");
+  const [savedId, setSavedId] = useState<string | null>(null);
 
   useEffect(() => {
     ringsRef.current = snap.rings;
@@ -310,11 +319,17 @@ export function FieldPlan({ snap, onBack }: { snap: Snap; onBack: () => void }) 
     if (cornersRef.current.length < 3) return;
     const farm = snap.rings.find((r) => r.origin)?.origin ?? centerRef.current;
     const ring: XY[] = cornersRef.current.map((c) => toLocal(farm, c.lng, c.lat));
-    engine.addPlannedField(name, farm, ring);
+    const id = engine.addPlannedField(name, farm, ring);
     cornersRef.current = [];
     setCorners([]);
     setName("");
-    setNote("Field saved. Tap the next field, or go back.");
+    if (id && onCut) {
+      setSavedId(id);
+      setNote("Field saved. Begin cutting it, or outline another.");
+    } else {
+      setSavedId(null);
+      setNote("Field saved. Tap the next field, or go back.");
+    }
   };
 
   const undo = () => {
@@ -406,6 +421,15 @@ export function FieldPlan({ snap, onBack }: { snap: Snap; onBack: () => void }) 
             Save field
           </Btn>
         </div>
+        {savedId && onCut && (
+          <button
+            type="button"
+            onClick={() => onCut(savedId)}
+            className="mt-2 flex h-14 w-full items-center justify-center rounded-xl bg-green text-base font-semibold text-green-ink"
+          >
+            Begin cutting this field
+          </button>
+        )}
         <p className="mt-3 text-sm text-muted">Time left uses the acres still to cut, your speed, and the cut width minus overlap.</p>
         <ul className="mt-2 grid gap-2 pb-3">
           {snap.rings.length === 0 ? (
@@ -420,16 +444,27 @@ export function FieldPlan({ snap, onBack }: { snap: Snap; onBack: () => void }) 
                     {r.inJob && r.leftSec != null ? " · " + leftLabel(r.leftSec) : ""}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => engine.toggleJobField(r.id)}
-                  className={
-                    "h-10 shrink-0 rounded-full px-3 text-sm font-semibold " +
-                    (r.inJob ? "bg-green text-green-ink" : "border border-line bg-surface-2")
-                  }
-                >
-                  {r.inJob ? "In job" : "Add"}
-                </button>
+                <div className="flex shrink-0 gap-2">
+                  {onCut && (
+                    <button
+                      type="button"
+                      onClick={() => onCut(r.id)}
+                      className="h-12 rounded-full bg-amber px-3 text-sm font-semibold text-amber-ink"
+                    >
+                      {r.coveredM2 > 1 ? "Continue" : "Begin"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => engine.toggleJobField(r.id)}
+                    className={
+                      "h-12 shrink-0 rounded-full px-3 text-sm font-semibold " +
+                      (r.inJob ? "bg-green text-green-ink" : "border border-line bg-surface-2")
+                    }
+                  >
+                    {r.inJob ? "In job" : "Add"}
+                  </button>
+                </div>
               </li>
             ))
           )}

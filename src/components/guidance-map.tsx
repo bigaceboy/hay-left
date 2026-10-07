@@ -125,10 +125,8 @@ export function GuidanceMap() {
       const h = wrap.clientHeight;
       canvas.width = Math.max(1, Math.floor(w * dpr));
       canvas.height = Math.max(1, Math.floor(h * dpr));
+      fitOnce();
     };
-    const ro = new ResizeObserver(resize);
-    ro.observe(wrap);
-    resize();
 
     const workingZoom = () => {
       const sc = engine.scene();
@@ -136,7 +134,41 @@ export function GuidanceMap() {
       ppmRef.current = (w * 0.86) / (5.5 * Math.max(sc.spacing, 0.5));
       headingUp.current = true;
     };
-    workingZoom();
+    /** Whole outline on screen, inside the speed and message overlays. North up so the shape reads. */
+    const fitField = () => {
+      const sc = engine.scene();
+      const viewW = wrap.clientWidth || 360;
+      const viewH = wrap.clientHeight || 480;
+      const hasField = sc.boundary.length >= 3;
+      const points = hasField ? sc.boundary : [
+        { x: sc.x - 55, y: sc.y - 55 },
+        { x: sc.x + 55, y: sc.y - 55 },
+        { x: sc.x + 55, y: sc.y + 55 },
+        { x: sc.x - 55, y: sc.y + 55 },
+      ];
+      const tractorY = viewH * 0.62;
+      const upPx = Math.max(36, tractorY - 86);
+      const downPx = Math.max(36, viewH - 72 - tractorY);
+      const sidePx = Math.max(36, viewW / 2 - 16);
+      let ppm = 80;
+      for (const p of points) {
+        const dx = Math.abs(p.x - sc.x);
+        const dy = p.y - sc.y;
+        ppm = Math.min(ppm, sidePx / Math.max(dx, 1));
+        ppm = Math.min(ppm, (dy >= 0 ? upPx : downPx) / Math.max(Math.abs(dy), 1));
+      }
+      ppmRef.current = Math.min(80, Math.max(0.15, ppm * 0.92));
+      headingUp.current = hasField ? false : headingUp.current;
+    };
+    let didFit = false;
+    const fitOnce = () => {
+      if (didFit || wrap.clientWidth < 2 || wrap.clientHeight < 2) return;
+      fitField();
+      didFit = true;
+    };
+    const ro = new ResizeObserver(resize);
+    ro.observe(wrap);
+    resize();
 
     const cssVar = (name: string, fallback: string) => {
       const v = getComputedStyle(wrap).getPropertyValue(name).trim();
@@ -358,17 +390,11 @@ export function GuidanceMap() {
 
     const api = {
       zoom(factor: number) {
-        ppmRef.current = Math.min(80, Math.max(0.4, ppmRef.current * factor));
+        ppmRef.current = Math.min(80, Math.max(0.15, ppmRef.current * factor));
       },
       fit() {
-        const sc = engine.scene();
-        let maxR = 40;
-        for (const p of sc.boundary) {
-          maxR = Math.max(maxR, Math.hypot(p.x - sc.x, p.y - sc.y));
-        }
-        const viewW = wrap.clientWidth || 360;
-        const viewH = wrap.clientHeight || 400;
-        ppmRef.current = (Math.min(viewW, viewH) * 0.42) / maxR;
+        didFit = true;
+        fitField();
         headingUp.current = false;
       },
       follow() {
@@ -382,7 +408,7 @@ export function GuidanceMap() {
 
     let pinchDist = 0;
     const clampZoom = (factor: number) => {
-      ppmRef.current = Math.min(80, Math.max(0.4, ppmRef.current * factor));
+      ppmRef.current = Math.min(80, Math.max(0.15, ppmRef.current * factor));
     };
     const onButton = (target: EventTarget | null) =>
       target instanceof Element && Boolean(target.closest("button"));

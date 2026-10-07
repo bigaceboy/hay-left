@@ -24,7 +24,7 @@ const JOBS: { id: Job; label: string }[] = [
 
 const PRESETS = [5, 6, 7, 9, 10, 12, 15];
 
-type View = "home" | "work" | "fields" | "history" | "recap" | "plan";
+type View = "home" | "work" | "fields" | "history" | "recap" | "plan" | "pick";
 
 function useSnap(): Snap {
   return useSyncExternalStore(engine.subscribe, engine.snap, engine.snap);
@@ -74,6 +74,7 @@ function speedText(mps: number, units: Units): string {
 export function HaylineApp() {
   const snap = useSnap();
   const [view, setView] = useState<View>("home");
+  const [planFrom, setPlanFrom] = useState<"home" | "pick">("home");
   const [rig, setRig] = useState(false);
   const [recap, setRecap] = useState<SessionRec | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; body: string; go: () => void } | null>(null);
@@ -119,8 +120,16 @@ export function HaylineApp() {
             engine.startPractice();
             openWork();
           }}
+          onOpenField={(id, sim) => {
+            if (sim) engine.startPractice();
+            else engine.startGps(id);
+            openWork();
+          }}
           onFields={() => setView("fields")}
-          onPlan={() => setView("plan")}
+          onPlan={() => {
+            setPlanFrom("home");
+            setView("plan");
+          }}
           onHistory={() => setView("history")}
           onRig={() => setRig(true)}
         />
@@ -135,7 +144,28 @@ export function HaylineApp() {
               setView("recap");
             } else setView("home");
           }}
+          onSwitch={() => {
+            engine.pauseField();
+            setView("pick");
+          }}
           onRig={() => setRig(true)}
+        />
+      )}
+      {view === "pick" && (
+        <FieldSwitch
+          snap={snap}
+          onBack={() => {
+            engine.resumeCutting();
+            openWork();
+          }}
+          onPick={(id) => {
+            engine.startGps(id);
+            openWork();
+          }}
+          onOutline={() => {
+            setPlanFrom("pick");
+            setView("plan");
+          }}
         />
       )}
       {view === "fields" && (
@@ -157,7 +187,20 @@ export function HaylineApp() {
         />
       )}
       {view === "history" && <SessionLog snap={snap} onBack={() => setView("home")} />}
-      {view === "plan" && <FieldPlan snap={snap} onBack={() => setView("home")} />}
+      {view === "plan" && (
+        <FieldPlan
+          snap={snap}
+          onBack={() => setView(planFrom === "pick" ? "pick" : "home")}
+          onCut={
+            planFrom === "pick"
+              ? (id) => {
+                  engine.startGps(id);
+                  openWork();
+                }
+              : undefined
+          }
+        />
+      )}
       {view === "recap" && recap && (
         <Recap
           snap={snap}
@@ -214,10 +257,156 @@ export function HaylineApp() {
   );
 }
 
+function WakeNotice({ wake }: { wake: Snap["wake"] }) {
+  if (wake === "awake") {
+    return <p className="text-center text-sm font-semibold text-on">Screen awake</p>;
+  }
+  if (wake === "failed") {
+    return (
+      <button
+        type="button"
+        onClick={() => engine.keepAwake()}
+        className="flex h-14 w-full items-center justify-center rounded-xl border border-transparent bg-amber px-3 text-center text-base font-semibold text-amber-ink"
+      >
+        Wake lock failed · Tap to keep awake
+      </button>
+    );
+  }
+  return null;
+}
+
+function NamedFieldButton({
+  id,
+  name,
+  detail,
+  action,
+  onOpen,
+}: {
+  id: string;
+  name: string;
+  detail: string;
+  action: string;
+  onOpen: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(name);
+  if (editing) {
+    return (
+      <li>
+        <form
+          className="grid gap-2 rounded-xl border border-line bg-surface p-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            engine.renameField(id, draft);
+            setEditing(false);
+          }}
+        >
+          <input
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            aria-label="Field name"
+            autoFocus
+            className="h-14 w-full rounded-xl border border-line bg-bg px-3 text-base"
+          />
+          <div className="grid grid-cols-2 gap-2">
+            <button type="submit" className="h-12 rounded-xl bg-green text-base font-semibold text-green-ink">
+              Save
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditing(false)}
+              className="h-12 rounded-xl border border-line bg-surface-2 text-base font-semibold"
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      </li>
+    );
+  }
+  return (
+    <li className="grid gap-2">
+      <button
+        type="button"
+        onClick={onOpen}
+        className="flex min-h-14 w-full items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3 py-3 text-left"
+      >
+        <span className="min-w-0">
+          <span className="block truncate font-semibold">{name}</span>
+          <span className="block text-sm text-muted">{detail}</span>
+        </span>
+        <span className="shrink-0 text-sm font-semibold text-amber">{action}</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setDraft(name);
+          setEditing(true);
+        }}
+        className="flex h-12 w-full items-center justify-center rounded-xl border border-line bg-surface-2 text-sm font-semibold"
+      >
+        Rename
+      </button>
+    </li>
+  );
+}
+
+function WorkRename({ fieldId, fieldName }: { fieldId: string | null; fieldName: string | null }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(fieldName ?? "");
+  if (!fieldId) return null;
+  if (editing) {
+    return (
+      <form
+        className="grid gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          engine.renameField(fieldId, draft);
+          setEditing(false);
+        }}
+      >
+        <input
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          aria-label="Field name"
+          autoFocus
+          className="h-14 w-full rounded-xl border border-line bg-surface px-3 text-base"
+        />
+        <div className="grid grid-cols-2 gap-2">
+          <button type="submit" className="h-12 rounded-xl bg-green text-base font-semibold text-green-ink">
+            Save
+          </button>
+          <button
+            type="button"
+            onClick={() => setEditing(false)}
+            className="h-12 rounded-xl border border-line bg-surface-2 text-base font-semibold"
+          >
+            Cancel
+          </button>
+        </div>
+      </form>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        setDraft(fieldName ?? "");
+        setEditing(true);
+      }}
+      className="flex h-12 w-full items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3 text-left"
+    >
+      <span className="min-w-0 truncate font-semibold">{fieldName ?? "Field"}</span>
+      <span className="shrink-0 text-sm font-semibold text-amber">Rename</span>
+    </button>
+  );
+}
+
 function Home({
   snap,
   onGps,
   onPractice,
+  onOpenField,
   onFields,
   onPlan,
   onHistory,
@@ -226,6 +415,7 @@ function Home({
   snap: Snap;
   onGps: () => void;
   onPractice: () => void;
+  onOpenField: (id: string, sim: boolean) => void;
   onFields: () => void;
   onPlan: () => void;
   onHistory: () => void;
@@ -233,7 +423,7 @@ function Home({
 }) {
   const widthShown = snap.units === "us" ? snap.widthFt : snap.widthFt * M_PER_FT;
   const widthUnit = snap.units === "us" ? "ft" : "m";
-  const recent = snap.fields.slice(0, 3);
+  const listed = [...snap.fields].sort((a, b) => Number(b.inJob) - Number(a.inJob) || b.updated - a.updated);
   return (
     <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto px-4 pt-6 safe-b">
       <header className="flex items-start justify-between gap-3">
@@ -367,24 +557,29 @@ function Home({
             All fields
           </button>
         </div>
-        {recent.length === 0 ? (
+        {listed.length === 0 ? (
           <p className="mt-2 rounded-xl border border-dashed border-line px-3 py-4 text-sm text-muted">
             No fields yet. Practice drive loads a sample field so you can try the lightbar before you mow.
           </p>
         ) : (
-          <ul className="mt-2 grid gap-2">
-            {recent.map((f) => (
-              <li key={f.id} className="flex items-center justify-between rounded-xl border border-line bg-surface px-3 py-3">
-                <div>
-                  <p className="font-semibold">{f.name}</p>
-                  <p className="text-sm text-muted">
-                    {areaText(f.acresM2, snap.units)} {areaUnit(snap.units)} covered
-                    {f.boundaryM2 != null ? " · " + areaText(f.boundaryM2, snap.units) + " " + areaUnit(snap.units) + " field" : ""}
-                    {f.hasAb ? " · AB saved" : ""}
-                  </p>
-                </div>
-                {f.sim && <span className="text-xs font-semibold text-amber">Practice</span>}
-              </li>
+          <ul className="mt-2 grid gap-3">
+            {listed.map((f) => (
+              <NamedFieldButton
+                key={f.id}
+                id={f.id}
+                name={f.name}
+                detail={
+                  areaText(f.acresM2, snap.units) +
+                  " " +
+                  areaUnit(snap.units) +
+                  " covered" +
+                  (f.boundaryM2 != null ? " · " + areaText(f.boundaryM2, snap.units) + " " + areaUnit(snap.units) + " field" : "") +
+                  (f.hasAb ? " · AB saved" : "") +
+                  (f.inJob ? " · In this job" : "")
+                }
+                action={f.sim ? "Practice" : f.acresM2 > 1 ? "Continue" : "Begin"}
+                onOpen={() => onOpenField(f.id, f.sim)}
+              />
             ))}
           </ul>
         )}
@@ -401,7 +596,17 @@ function Home({
   );
 }
 
-function Work({ snap, onEnd, onRig }: { snap: Snap; onEnd: () => void; onRig: () => void }) {
+function Work({
+  snap,
+  onEnd,
+  onSwitch,
+  onRig,
+}: {
+  snap: Snap;
+  onEnd: () => void;
+  onSwitch: () => void;
+  onRig: () => void;
+}) {
   const coach =
     snap.message ??
     (snap.ab === "none"
@@ -455,7 +660,7 @@ function Work({ snap, onEnd, onRig }: { snap: Snap; onEnd: () => void; onRig: ()
         </p>
         <p className="shrink-0">
           {clock(snap.elapsedSec)}
-          {snap.headland ? " · Headland" : snap.painting ? " · Painting" : " · Paused"}
+          {snap.headland ? " · Headland" : !snap.recording ? " · Paused" : snap.painting ? " · Painting" : " · Ready"}
           {snap.pass != null && Math.abs(snap.pass) < 40 ? " · Pass " + (snap.pass > 0 ? "+" : "") + snap.pass : ""}
         </p>
         <button type="button" aria-label="Rig settings" onClick={onRig} className="flex h-8 w-8 shrink-0 items-center justify-center text-fg">
@@ -503,6 +708,7 @@ function Work({ snap, onEnd, onRig }: { snap: Snap; onEnd: () => void; onRig: ()
         )}
       </div>
       <div className="controls grid gap-2 border-t border-line bg-bg p-2 safe-b">
+        <WakeNotice wake={snap.wake} />
         <div className="grid grid-cols-4 gap-2">
           <Action tone={snap.ab === "none" ? "amber" : "ghost"} onClick={() => engine.setA()}>
             Set A
@@ -515,6 +721,14 @@ function Work({ snap, onEnd, onRig }: { snap: Snap; onEnd: () => void; onRig: ()
             End
           </Action>
         </div>
+        <button
+          type="button"
+          onClick={onSwitch}
+          className="flex h-14 items-center justify-center rounded-xl border border-transparent bg-amber text-base font-semibold text-amber-ink"
+        >
+          Switch field
+        </button>
+        <WorkRename fieldId={snap.fieldId} fieldName={snap.fieldName} />
         <div className="grid grid-cols-4 gap-2">
           <Action tone={snap.boundaryMode ? "green" : "ghost"} onClick={() => engine.toggleBoundary()}>
             Edge
@@ -632,6 +846,77 @@ function Stat({ k, v, u }: { k: string; v: string; u: string }) {
       <p className="num text-2xl">{v}</p>
       <p className="truncate text-xs text-muted">{u}</p>
     </div>
+  );
+}
+
+function FieldSwitch({
+  snap,
+  onBack,
+  onPick,
+  onOutline,
+}: {
+  snap: Snap;
+  onBack: () => void;
+  onPick: (id: string) => void;
+  onOutline: () => void;
+}) {
+  const real = snap.fields.filter((f) => !f.sim);
+  const ordered = [
+    ...real.filter((f) => f.id === snap.fieldId),
+    ...real.filter((f) => f.inJob && f.id !== snap.fieldId),
+    ...real.filter((f) => !f.inJob && f.id !== snap.fieldId),
+  ];
+  return (
+    <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto safe-b">
+      <SheetHeader title="Switch field" onBack={onBack} />
+      <p className="px-4 text-sm text-muted">
+        {snap.fieldName
+          ? snap.fieldName + " is paused and saved. GPS stays on. Back keeps cutting this field."
+          : "Pick a field. GPS stays on."}
+      </p>
+      <div className="px-4 pt-3">
+        <WakeNotice wake={snap.wake} />
+      </div>
+      <ul className="mt-3 grid gap-3 px-4">
+        {ordered.length === 0 ? (
+          <li className="rounded-xl border border-dashed border-line px-3 py-4 text-sm text-muted">
+            No saved fields yet. Outline the next one, then begin cutting it.
+          </li>
+        ) : (
+          ordered.map((f) => {
+            const here = f.id === snap.fieldId;
+            const label = here ? "Resume" : f.acresM2 > 1 ? "Continue" : "Begin";
+            return (
+              <NamedFieldButton
+                key={f.id}
+                id={f.id}
+                name={f.name}
+                detail={
+                  areaText(f.acresM2, snap.units) +
+                  " " +
+                  areaUnit(snap.units) +
+                  " covered" +
+                  (f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : "") +
+                  (here ? " · Paused" : f.inJob ? " · In this job" : "")
+                }
+                action={label}
+                onOpen={() => onPick(f.id)}
+              />
+            );
+          })
+        )}
+      </ul>
+      <div className="px-4 pt-3">
+        <button
+          type="button"
+          onClick={onOutline}
+          className="flex h-14 w-full items-center justify-center gap-2 rounded-xl border border-line bg-surface text-base font-semibold"
+        >
+          <MapPinned className="size-5" />
+          Outline a new field
+        </button>
+      </div>
+    </main>
   );
 }
 
@@ -918,7 +1203,7 @@ function Rig({
           </Action>
           <p className="flex items-start gap-2 text-sm text-muted">
             <Gauge className="mt-0.5 size-4 shrink-0" />
-            Screen stays awake while a job is running. Coverage pauses automatically in a headland turn unless you turn that off.
+            The job screen says Screen awake while the lock holds. If it says Wake lock failed, tap that button. A quiet video also stays playing so the phone is less likely to sleep. Coverage pauses in a headland turn unless you turn that off.
           </p>
         </div>
       </div>

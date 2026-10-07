@@ -20,7 +20,7 @@
  * `process.env`, which is why the merge has to happen before Vite starts.
  */
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -104,6 +104,16 @@ export function isMainModule(moduleUrl) {
   }
 }
 
+/**
+ * Run a package bin via its JS entry. Windows `spawn("vite")` cannot see the
+ * `.cmd` shim npm puts on PATH, so `npm run dev` exited before the server started.
+ */
+function commandLaunch(command, args) {
+  const bundled = join(projectRoot(), "node_modules", command, "bin", command + ".js");
+  if (existsSync(bundled)) return { command: process.execPath, args: [bundled, ...args] };
+  return { command, args };
+}
+
 function main(argv) {
   const [command, ...args] = argv;
   if (!command) {
@@ -111,7 +121,8 @@ function main(argv) {
     process.exit(2);
   }
   const env = mergeAppEnv(readAppEnv(projectRoot()), process.env);
-  const child = spawn(command, args, { stdio: "inherit", env });
+  const launch = commandLaunch(command, args);
+  const child = spawn(launch.command, launch.args, { stdio: "inherit", env });
   // The dev server is long-running and is stopped by signalling this wrapper.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, () => child.kill(signal));
