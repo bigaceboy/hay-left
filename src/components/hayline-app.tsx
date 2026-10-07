@@ -428,7 +428,7 @@ function Home({
       <header className="flex items-start justify-between gap-3">
         <div>
           <p className="flex items-center gap-2 text-sm font-semibold text-amber">
-            <img src="/favicon.svg" alt="" className="size-5" />
+            <img src="/favicon.png" alt="" className="size-8 rounded-md" />
             HayLine
           </p>
           <h1 className="mt-1 text-3xl font-semibold tracking-tight">Field guidance</h1>
