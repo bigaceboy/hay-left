@@ -8,7 +8,6 @@ import {
   MapPinned,
   Play,
   Settings,
-  Wheat,
 } from "lucide-react";
 import { GuidanceMap } from "@/components/guidance-map";
 import { FieldPlan } from "@/components/field-plan";
@@ -429,7 +428,7 @@ function Home({
       <header className="flex items-start justify-between gap-3">
         <div>
           <p className="flex items-center gap-2 text-sm font-semibold text-amber">
-            <Wheat className="size-4" aria-hidden />
+            <img src="/favicon.svg" alt="" className="size-5" />
             HayLine
           </p>
           <h1 className="mt-1 text-3xl font-semibold tracking-tight">Field guidance</h1>
