@@ -69,6 +69,8 @@ export type Snap = {
   overlapPct: number;
   offsetFt: number;
   job: Job;
+  /** Catalog id from equipment.ts. Missing on older saves. Width is not rewritten from it. */
+  equipmentId: string | null;
   countHeadlands: boolean;
   running: boolean;
   source: "gps" | "practice" | null;
@@ -150,6 +152,7 @@ type Persisted = {
   offsetM: number;
   job: Job;
   countHeadlands: boolean;
+  equipmentId?: string | null;
   activeFieldId: string | null;
   jobIds?: string[];
   paceMps?: number;
@@ -166,6 +169,7 @@ type Live = {
   offsetM: number;
   job: Job;
   countHeadlands: boolean;
+  equipmentId: string | null;
   fields: FieldRec[];
   sessions: SessionRec[];
   activeFieldId: string | null;
@@ -226,6 +230,7 @@ function blankLive(): Live {
     offsetM: 0,
     job: "mow",
     countHeadlands: false,
+    equipmentId: null,
     fields: [],
     sessions: [],
     activeFieldId: null,
@@ -502,6 +507,7 @@ function buildSnap(): Snap {
     offsetFt: state.offsetM * FT_PER_M,
     job: state.job,
     countHeadlands: state.countHeadlands,
+    equipmentId: state.equipmentId,
     running: state.running,
     source: state.source,
     gpsStatus: state.gpsStatus,
@@ -619,6 +625,7 @@ function persist(): void {
     offsetM: state.offsetM,
     job: state.job,
     countHeadlands: state.countHeadlands,
+    equipmentId: state.equipmentId,
     activeFieldId: state.activeFieldId,
     jobIds: state.jobIds,
     paceMps: state.paceMps,
@@ -660,6 +667,7 @@ function applyPersisted(data: Persisted): void {
   state.offsetM = Number.isFinite(data.offsetM) ? data.offsetM : 0;
   state.job = data.job ?? "mow";
   state.countHeadlands = Boolean(data.countHeadlands);
+  state.equipmentId = validEquipmentId(data.equipmentId);
   state.fields = Array.isArray(data.fields) ? data.fields : [];
   state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
   state.jobIds = Array.isArray(data.jobIds)
@@ -670,6 +678,10 @@ function applyPersisted(data: Persisted): void {
   const wanted = data.activeFieldId;
   const f = state.fields.find((x) => x.id === wanted) ?? state.fields[0];
   if (f) loadField(f);
+}
+
+function validEquipmentId(id: unknown): string | null {
+  return typeof id === "string" && /^[a-z0-9-]{1,80}$/.test(id) ? id : null;
 }
 
 function nextFieldName(): string {
@@ -1400,6 +1412,16 @@ export const engine = {
     persist();
     emitNow();
   },
+  /** Remember a catalog machine and, when a width is passed, apply that width. Clearing the id leaves the width alone. */
+  setEquipment(id: string | null, widthFt?: number): void {
+    state.equipmentId = validEquipmentId(id);
+    if (state.equipmentId && widthFt != null) {
+      this.setWidthFt(widthFt);
+      return;
+    }
+    persist();
+    emitNow();
+  },
   setCountHeadlands(on: boolean): void {
     state.countHeadlands = on;
     updateHeadland();
@@ -1762,6 +1784,7 @@ export const engine = {
       offsetM: state.offsetM,
       job: state.job,
       countHeadlands: state.countHeadlands,
+      equipmentId: state.equipmentId,
       activeFieldId: state.activeFieldId,
       jobIds: state.jobIds,
       paceMps: state.paceMps,

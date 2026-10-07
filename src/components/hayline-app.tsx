@@ -11,7 +11,9 @@ import {
 } from "lucide-react";
 import { GuidanceMap } from "@/components/guidance-map";
 import { FieldPlan } from "@/components/field-plan";
+import { MachinePicker } from "@/components/machine-picker";
 import { engine, type Job, type SessionRec, type Snap } from "@/lib/engine";
+import { formatWidth, jobNoun, machineById } from "@/lib/equipment";
 import { M_PER_FT, areaOf, lengthOf, mpsToKmh, mpsToMph, type Units } from "@/lib/geo";
 
 const JOBS: { id: Job; label: string }[] = [
@@ -420,10 +422,15 @@ function Home({
   onHistory: () => void;
   onRig: () => void;
 }) {
+  const [machinesOpen, setMachinesOpen] = useState(false);
   const widthShown = snap.units === "us" ? snap.widthFt : snap.widthFt * M_PER_FT;
   const widthUnit = snap.units === "us" ? "ft" : "m";
+  const chosen = machineById(snap.equipmentId);
+  const chosenHere = chosen ? chosen.jobs.includes(snap.job) : false;
+  const adjusted = chosen ? Math.abs(snap.widthFt - chosen.widthFt) > 0.05 : false;
   const listed = [...snap.fields].sort((a, b) => Number(b.inJob) - Number(a.inJob) || b.updated - a.updated);
   return (
+    <>
     <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto px-4 pt-6 safe-b">
       <header className="flex items-start justify-between gap-3">
         <div>
@@ -457,10 +464,31 @@ function Home({
           <h2 className="text-sm font-semibold text-muted">Implement width</h2>
           <p className="text-sm text-muted">{snap.job === "mow" ? "Mower" : JOBS.find((j) => j.id === snap.job)?.label}</p>
         </div>
+        <button
+          type="button"
+          onClick={() => setMachinesOpen(true)}
+          className="mt-2 flex min-h-14 w-full items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3 py-2 text-left"
+        >
+          <span className="min-w-0">
+            <span className="block truncate text-base font-semibold">
+              {chosen ? `${chosen.brand} ${chosen.model}` : `Choose a ${jobNoun(snap.job)}`}
+            </span>
+            <span className="block text-sm text-muted">
+              {chosen
+                ? adjusted
+                  ? "Width changed by hand"
+                  : chosenHere
+                    ? `Catalog ${formatWidth(chosen.widthFt)} ft`
+                    : `Listed as a ${chosen.jobs.map(jobNoun).join(" and ")}`
+                : "Sets the width. Overlap stays yours."}
+            </span>
+          </span>
+          <ChevronRight className="size-5 shrink-0" />
+        </button>
         <div className="mt-2 flex items-center gap-2">
           <Action onClick={() => engine.setWidthFt(snap.widthFt - (snap.units === "us" ? 0.5 : 0.328))}>−</Action>
           <div className="flex h-16 flex-1 flex-col items-center justify-center rounded-xl border border-line bg-surface">
-            <span className="num text-4xl">{widthShown.toFixed(1)}</span>
+            <span className="num text-4xl">{formatWidth(widthShown)}</span>
             <span className="text-xs text-muted">{widthUnit}</span>
           </div>
           <Action onClick={() => engine.setWidthFt(snap.widthFt + (snap.units === "us" ? 0.5 : 0.328))}>+</Action>
@@ -473,7 +501,7 @@ function Home({
               onClick={() => engine.setWidthFt(ft)}
               className={
                 "h-10 rounded-full border px-3 text-sm font-semibold " +
-                (Math.abs(snap.widthFt - ft) < 0.2
+                (Math.abs(snap.widthFt - ft) < 0.06
                   ? "border-transparent bg-amber text-amber-ink"
                   : "border-line bg-surface text-fg")
               }
@@ -592,6 +620,8 @@ function Home({
         Guidance only — you still drive. Phone GPS is usually 10–15 ft, enough to hold a hay swath, not a crop row. Works with no cell signal once the page is open.
       </p>
     </main>
+    {machinesOpen && <MachinePicker snap={snap} onClose={() => setMachinesOpen(false)} />}
+    </>
   );
 }
 
@@ -800,11 +830,11 @@ function OverlapPicker({ snap }: { snap: Snap }) {
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold text-muted">Overlap</h2>
         <p className="text-sm text-muted">
-          Pass every {passShown.toFixed(1)} {unit}
+          Pass every {formatWidth(passShown)} {unit}
         </p>
       </div>
       <p className="mt-1 text-sm text-muted">
-        Taken off the {widthShown.toFixed(1)} {unit} mower so the next pass covers the last cut.
+        Taken off the {formatWidth(widthShown)} {unit} {jobNoun(snap.job)} so the next pass covers the last cut.
       </p>
       <div className="mt-2 flex items-center gap-2">
         <Action onClick={() => engine.setOverlapFt(snap.overlapFt - 0.5)}>−</Action>
