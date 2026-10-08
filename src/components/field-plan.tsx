@@ -67,6 +67,21 @@ function ringLngLat(ring: PlanRing): LngLat[] {
   return ring.boundary.map((p) => fromLocal(ring.origin as LngLat, p.x, p.y));
 }
 
+function movedMeters(a: LngLat, b: LngLat): number {
+  const mPerLng = M_PER_DEG * Math.cos((a.lat * Math.PI) / 180);
+  const dx = (b.lng - a.lng) * mPerLng;
+  const dy = (b.lat - a.lat) * M_PER_DEG;
+  return Math.hypot(dx, dy);
+}
+
+function freshFix(pos: GeolocationPosition): LngLat | null {
+  const stamp = pos.timestamp;
+  if (Number.isFinite(stamp) && stamp > 1e11 && Date.now() - stamp > 20000) return null;
+  const accuracy = pos.coords.accuracy;
+  if (accuracy != null && Number.isFinite(accuracy) && accuracy > 1500) return null;
+  return { lng: pos.coords.longitude, lat: pos.coords.latitude };
+}
+
 function draftArea(corners: LngLat[], origin: LngLat): number {
   if (corners.length < 3) return 0;
   return polygonArea(corners.map((c) => toLocal(origin, c.lng, c.lat)));
@@ -107,7 +122,10 @@ export function FieldPlan({
   const zoomRef = useRef(16);
   const cornersRef = useRef<LngLat[]>([]);
   const ringsRef = useRef<PlanRing[]>(snap.rings);
-  const centered = useRef(false);
+  const followRef = useRef(true);
+  const gotFix = useRef(false);
+  const meRef = useRef<LngLat | null>(null);
+  const takeFix = useRef<(pos: GeolocationPosition) => void>(() => {});
   const [corners, setCorners] = useState<LngLat[]>([]);
   const [name, setName] = useState("");
   const [note, setNote] = useState("Drag the photo. Tap a corner of the field.");
@@ -118,8 +136,9 @@ export function FieldPlan({
   }, [snap.rings]);
 
   useEffect(() => {
+    if (gotFix.current || !followRef.current) return;
     const known = snap.rings.find((r) => r.origin && r.boundary.length > 0);
-    if (!known?.origin || centered.current) return;
+    if (!known?.origin) return;
     const ring = ringLngLat(known);
     if (ring.length === 0) return;
     let lng = 0;
@@ -129,8 +148,49 @@ export function FieldPlan({
       lat += p.lat;
     }
     centerRef.current = { lng: lng / ring.length, lat: lat / ring.length };
-    centered.current = true;
   }, [snap.rings]);
+
+  takeFix.current = (pos) => {
+    const ll = freshFix(pos);
+    if (!ll) return;
+    meRef.current = ll;
+    const first = !gotFix.current;
+    gotFix.current = true;
+    const moved = movedMeters(centerRef.current, ll);
+    if (followRef.current && (first || moved > 120)) {
+      centerRef.current = ll;
+      if (first) zoomRef.current = Math.max(zoomRef.current, 17);
+      setNote("Centered on you. Tap the corners.");
+    }
+  };
+
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      setNote("This phone has no GPS. Drag the photo, then tap the corners.");
+      return;
+    }
+    setNote("Finding you…");
+    const watch = navigator.geolocation.watchPosition(
+      (pos) => takeFix.current(pos),
+      () => {
+        if (!gotFix.current) setNote("No fix yet. Step outside, then tap Find me.");
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
+    );
+    const onVis = () => {
+      if (document.visibilityState !== "visible" || !followRef.current) return;
+      navigator.geolocation.getCurrentPosition((pos) => takeFix.current(pos), () => {}, {
+        enableHighAccuracy: true,
+        maximumAge: 0,
+        timeout: 20000,
+      });
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      navigator.geolocation.clearWatch(watch);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -233,6 +293,21 @@ export function FieldPlan({
           ctx.fillText(String(i + 1), s.x, s.y);
         });
       }
+      const here = meRef.current;
+      if (here) {
+        const s = toScreen(here, center, z, w, h);
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, 16, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(61, 155, 255, 0.28)";
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, 7, 0, Math.PI * 2);
+        ctx.fillStyle = "#3d9bff";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#f7faf6";
+        ctx.stroke();
+      }
     };
     raf = requestAnimationFrame(draw);
 
@@ -275,6 +350,10 @@ export function FieldPlan({
       moved += Math.hypot(dx, dy);
       last = { x: e.clientX, y: e.clientY };
       if (moved < 8) return;
+      if (followRef.current) {
+        followRef.current = false;
+        setNote("Map held here. Tap Find me to jump back to you.");
+      }
       const center = centerRef.current;
       const scale = mppAt(center.lat, zoomRef.current);
       const mPerLng = M_PER_DEG * Math.cos((center.lat * Math.PI) / 180);
@@ -343,15 +422,21 @@ export function FieldPlan({
       setNote("This phone has no GPS.");
       return;
     }
-    setNote("Finding you…");
+    followRef.current = true;
+    const here = meRef.current;
+    if (here) {
+      centerRef.current = here;
+      zoomRef.current = 17;
+      setNote("Centered on you. Tap the corners.");
+    } else {
+      setNote("Finding you…");
+    }
     navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        centerRef.current = { lng: pos.coords.longitude, lat: pos.coords.latitude };
-        zoomRef.current = 17;
-        setNote("Centered on you. Tap the corners.");
+      (pos) => takeFix.current(pos),
+      () => {
+        if (!gotFix.current) setNote("No fix yet. Step outside, then tap Find me.");
       },
-      () => setNote("No fix yet. Step outside, then tap Find me."),
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 4000 },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
     );
   };
 

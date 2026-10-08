@@ -26,6 +26,7 @@ import {
   type Units,
   type XY,
 } from "@/lib/geo";
+import { classifyGpsJump, coarseGpsSample, staleGpsSample } from "@/lib/gps-jump";
 
 export type Job = "mow" | "rake" | "ted" | "bale";
 
@@ -290,6 +291,8 @@ let coastLast = 0;
 let lastRealFixAt = 0;
 let lastRealX = 0;
 let lastRealY = 0;
+/** A rejected sample. A second one on the same spot is a real move, not a spike. */
+let pendingJump: XY | null = null;
 let lastLngLat: { lng: number; lat: number; accuracy: number; at: number } | null = null;
 let snapFix = false;
 let holdCoast = false;
@@ -839,26 +842,39 @@ function onPose(
     state.speedMps >= 0.45 &&
     state.speedMps <= 8 &&
     state.accuracyM <= 25;
+  const reported = speedIn != null && speedIn >= 0 ? speedIn : null;
+  const rejoining = snapFix && state.source === "gps";
+  let relocated = false;
+  if (!rejoining && state.source === "gps" && (lastRealFixAt || prevRaw)) {
+    const anchor = lastRealFixAt ? { x: lastRealX, y: lastRealY } : prevRaw;
+    if (anchor) {
+      const jump = Math.hypot(raw.x - anchor.x, raw.y - anchor.y);
+      const gapSec = lastRealFixAt ? Math.max(0, sinceReal / 1000) : Math.max(0, dt / 1000);
+      const judged = classifyGpsJump({
+        jumpM: jump,
+        gapSec,
+        speedMps: reported ?? state.speedMps,
+        pending: pendingJump,
+        raw,
+      });
+      pendingJump = judged.pending;
+      if (!judged.accept) return;
+      relocated = jump > 40;
+    }
+  } else {
+    pendingJump = null;
+  }
   if (heading != null && Number.isFinite(heading)) {
     if (state.source === "practice" || !state.hasFix) state.heading = heading;
     else state.heading = wrapAngle(state.heading + wrapAngle(heading - state.heading) * 0.45);
   }
-  let speedMps = speedIn != null && speedIn >= 0 ? speedIn : state.speedMps;
-  if ((speedIn == null || speedIn < 0) && state.source === "gps" && lastRealFixAt && sinceReal > 200) {
+  let speedMps = reported != null ? reported : state.speedMps;
+  if (!relocated && reported == null && state.source === "gps" && lastRealFixAt && sinceReal > 200 && sinceReal < 8000) {
     speedMps = Math.hypot(raw.x - lastRealX, raw.y - lastRealY) / (sinceReal / 1000);
-  } else if ((speedIn == null || speedIn < 0) && prevRaw && dt > 200) {
+  } else if (!relocated && reported == null && prevRaw && dt > 200 && dt < 8000) {
     speedMps = Math.hypot(raw.x - prevRaw.x, raw.y - prevRaw.y) / (dt / 1000);
   }
-  const rejoining = snapFix && state.source === "gps";
-  if (!rejoining && state.source === "gps" && lastRealFixAt) {
-    const jump = Math.hypot(raw.x - lastRealX, raw.y - lastRealY);
-    const allow = Math.max(8, speedMps * Math.max(sinceReal / 1000, 1) + 12);
-    if (jump > allow) return;
-  } else if (!rejoining && state.source === "gps" && prevRaw) {
-    const jump = Math.hypot(raw.x - prevRaw.x, raw.y - prevRaw.y);
-    const allow = Math.max(8, speedMps * Math.max(dt / 1000, 1) + 12);
-    if (jump > allow) return;
-  }
+  if (relocated && reported == null) speedMps = 0;
   state.lastMoveAt = t;
   state.x = raw.x;
   state.y = raw.y;
@@ -912,6 +928,7 @@ function stopLoops(): void {
   coastRaf = 0;
   coastLast = 0;
   lastRealFixAt = 0;
+  pendingJump = null;
   snapFix = false;
   holdCoast = false;
   if (clockTimer) clearInterval(clockTimer);
@@ -1086,6 +1103,7 @@ function commitVisits(current: SessionRec | null): void {
 function acceptNextFix(): void {
   snapFix = true;
   lastRealFixAt = 0;
+  pendingJump = null;
   holdCoast = false;
   state.gpsReady = false;
   state.lastPaint = null;
@@ -1248,6 +1266,7 @@ function reuseLastFix(): void {
 
 function onGps(pos: GeolocationPosition): void {
   const c = pos.coords;
+  if (staleGpsSample(pos.timestamp, Date.now()) || coarseGpsSample(c.accuracy)) return;
   lastLngLat = { lng: c.longitude, lat: c.latitude, accuracy: c.accuracy ?? 20, at: Date.now() };
   const field = activeField();
   if (!field || field.sim) return;
@@ -1269,6 +1288,8 @@ function onGps(pos: GeolocationPosition): void {
 }
 
 function onGpsError(err: GeolocationPositionError): void {
+  const fresh = state.gpsStatus === "fix" && lastRealFixAt > 0 && Date.now() - lastRealFixAt < 30000;
+  if (err.code !== 1 && fresh) return;
   state.gpsStatus = err.code === 1 ? "denied" : "unavailable";
   say(
     err.code === 1
