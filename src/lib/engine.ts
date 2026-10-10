@@ -18,6 +18,7 @@ import {
   polylineLength,
   pointInPolygon,
   stampSwath,
+  nextTravelHeading,
   toLocal,
   unpackCells,
   wrapAngle,
@@ -27,8 +28,24 @@ import {
   type XY,
 } from "@/lib/geo";
 import { classifyGpsJump, coarseGpsSample, staleGpsSample } from "@/lib/gps-jump";
+import {
+  emptyPace,
+  foldPaceSample,
+  phoneAverageMps,
+  trackAverageMps,
+  RIDICULOUS_MPS,
+  type PaceFold,
+  type PaceTotals,
+} from "@/lib/gps-pace";
 
-export type Job = "mow" | "rake" | "ted" | "bale";
+export const JOB_IDS = ["mow", "rake", "ted", "bale", "plow", "till", "seed", "harvest"] as const;
+export type Job = (typeof JOB_IDS)[number];
+
+export function isJob(value: unknown): value is Job {
+  return typeof value === "string" && (JOB_IDS as readonly string[]).includes(value);
+}
+/** Guide is the lightbar. Progress tracks acres, time, and the route. */
+export type TrackMode = "guide" | "progress";
 
 export type FieldRec = {
   id: string;
@@ -58,6 +75,14 @@ export type SessionRec = {
   overlapM2: number;
   distanceM: number;
   avgMps: number;
+  /** Time-weighted mean of speeds the phone reported. Missing on older saves. */
+  gpsMps?: number;
+  gpsSec?: number;
+  /** Distance divided by time between fixes. Zeros count. Spikes are left out. */
+  trackMps?: number;
+  trackSec?: number;
+  /** Which reading was on screen at the end of this visit. */
+  paceSource?: "phone" | "points";
 };
 
 type GpsStatus = "idle" | "searching" | "fix" | "denied" | "unavailable";
@@ -70,6 +95,7 @@ export type Snap = {
   overlapPct: number;
   offsetFt: number;
   job: Job;
+  trackMode: TrackMode;
   /** Catalog id from equipment.ts. Missing on older saves. Width is not rewritten from it. */
   equipmentId: string | null;
   countHeadlands: boolean;
@@ -81,6 +107,8 @@ export type Snap = {
   boundaryMode: boolean;
   hasFix: boolean;
   speed: number;
+  /** Which reading is on screen during a GPS run. Null in practice and between runs. */
+  speedFrom: "phone" | "points" | null;
   speedUnit: string;
   accuracy: number;
   accuracyUnit: string;
@@ -110,6 +138,7 @@ export type Snap = {
     sim: boolean;
     acresM2: number;
     boundaryM2: number | null;
+    created: number;
     updated: number;
     hasAb: boolean;
     inJob: boolean;
@@ -119,6 +148,8 @@ export type Snap = {
   jobCount: number;
   jobLeftM2: number;
   jobLeftSec: number | null;
+  /** Acres still uncovered on the field you are in. Null until that field is outlined. */
+  fieldLeftSec: number | null;
   hereName: string | null;
   hereLeftSec: number | null;
   paceMps: number;
@@ -152,6 +183,7 @@ type Persisted = {
   overlapM?: number;
   offsetM: number;
   job: Job;
+  trackMode?: TrackMode;
   countHeadlands: boolean;
   equipmentId?: string | null;
   activeFieldId: string | null;
@@ -169,6 +201,7 @@ type Live = {
   overlapM: number;
   offsetM: number;
   job: Job;
+  trackMode: TrackMode;
   countHeadlands: boolean;
   equipmentId: string | null;
   fields: FieldRec[];
@@ -192,6 +225,11 @@ type Live = {
   pauseStarted: number | null;
   movingMs: number;
   sessionDistanceM: number;
+  /** Both pace totals for this visit. Not saved while the run is still going. */
+  pace: PaceTotals;
+  paceShow: "phone" | "points";
+  phoneStreak: number;
+  lastPhoneMps: number | null;
   sessionNew: number;
   sessionOverlap: number;
   overlapKeys: Set<string>;
@@ -230,6 +268,7 @@ function blankLive(): Live {
     overlapM: 0,
     offsetM: 0,
     job: "mow",
+    trackMode: "progress",
     countHeadlands: false,
     equipmentId: null,
     fields: [],
@@ -253,6 +292,10 @@ function blankLive(): Live {
     pauseStarted: null,
     movingMs: 0,
     sessionDistanceM: 0,
+    pace: emptyPace(),
+    paceShow: "phone",
+    phoneStreak: 0,
+    lastPhoneMps: null,
     sessionNew: 0,
     sessionOverlap: 0,
     overlapKeys: new Set(),
@@ -309,6 +352,43 @@ let wakeVideo: HTMLVideoElement | null = null;
 let wakeAudio: HTMLAudioElement | null = null;
 /** Field visits stashed while switching. End commits them; a switch does not finish the job. */
 let pendingVisits: SessionRec[] = [];
+type FieldBackup = {
+  path: XY[][];
+  coveredB64: string;
+  acresM2: number;
+  boundary: XY[];
+  boundaryClosed: boolean;
+  pose: FieldRec["pose"];
+};
+/** State of each field at the moment this outing started, so Don't save can put it back. */
+let outingBackup = new Map<string, FieldBackup>();
+/** Fields created during this outing. Don't save removes them. */
+let outingNewIds = new Set<string>();
+let heldCurrent: SessionRec | null = null;
+let heldVisits: SessionRec[] = [];
+
+function clonePath(path: XY[][]): XY[][] {
+  return path.map((stroke) => stroke.map((p) => ({ x: p.x, y: p.y })));
+}
+
+function snapshotField(f: FieldRec): void {
+  if (outingBackup.has(f.id) || outingNewIds.has(f.id)) return;
+  outingBackup.set(f.id, {
+    path: clonePath(f.path),
+    coveredB64: f.coveredB64,
+    acresM2: f.acresM2,
+    boundary: f.boundary.map((p) => ({ x: p.x, y: p.y })),
+    boundaryClosed: f.boundaryClosed,
+    pose: f.pose ? { ...f.pose } : null,
+  });
+}
+
+function clearOutingHold(): void {
+  outingBackup = new Map();
+  outingNewIds = new Set();
+  heldCurrent = null;
+  heldVisits = [];
+}
 
 function spacingM(): number {
   const overlap = Math.min(state.widthM * 0.45, Math.max(0, state.overlapM));
@@ -348,8 +428,8 @@ function fieldCoveredM2(f: FieldRec): number {
   return f.id === state.activeFieldId ? cuttingM2() : f.acresM2;
 }
 
-function secondsFor(leftM2: number): number | null {
-  const rate = state.paceMps * spacingM();
+function secondsFor(leftM2: number, paceMps: number): number | null {
+  const rate = paceMps * spacingM();
   if (leftM2 <= 1) return 0;
   if (rate < 0.25) return null;
   return leftM2 / rate;
@@ -434,9 +514,23 @@ function overlapSessionM2(): number {
   return state.sessionOverlap * cellM2();
 }
 
+/** Instant speed stays on speedMps for painting. This is only what the screen and time-left use. */
+function shownSpeed(): { mps: number; from: "phone" | "points" | null; pace: number } {
+  const track = trackAverageMps(state.pace);
+  if (state.running && state.source === "gps" && state.paceShow === "points" && track != null) {
+    return { mps: track, from: "points", pace: track };
+  }
+  let mps = state.speedMps;
+  if (state.running && state.source === "gps" && state.phoneStreak === 0 && mps > RIDICULOUS_MPS) {
+    mps = state.lastPhoneMps != null ? state.lastPhoneMps : 0;
+  }
+  return { mps, from: state.running && state.source === "gps" ? "phone" : null, pace: state.paceMps };
+}
+
 function buildSnap(): Snap {
   const units = state.units;
-  const speed = units === "us" ? mpsToMph(state.speedMps) : mpsToKmh(state.speedMps);
+  const shown = shownSpeed();
+  const speed = units === "us" ? mpsToMph(shown.mps) : mpsToKmh(shown.mps);
   const acc = lengthOf(state.accuracyM, units);
   let crossM: number | null = null;
   let steer: Snap["steer"] = null;
@@ -461,7 +555,7 @@ function buildSnap(): Snap {
   const year = new Date().getFullYear();
   let seasonM2 = 0;
   for (const s of state.sessions) {
-    if (s.job === "mow" && new Date(s.started).getFullYear() === year) seasonM2 += s.acresM2;
+    if (s.job === state.job && new Date(s.started).getFullYear() === year) seasonM2 += s.acresM2;
   }
   const recent = preferredRealField();
   const ll = tractorLngLat();
@@ -477,7 +571,7 @@ function buildSnap(): Snap {
     const coveredM2 = fieldCoveredM2(f);
     const leftM2 = boundaryM2 == null ? 0 : Math.max(0, boundaryM2 - coveredM2);
     const inJob = state.jobIds.includes(f.id);
-    const leftSec = boundaryM2 == null ? null : secondsFor(leftM2);
+    const leftSec = boundaryM2 == null ? null : secondsFor(leftM2, shown.pace);
     if (inJob && boundaryM2 != null) {
       jobCount += 1;
       jobLeftM2 += leftM2;
@@ -500,6 +594,8 @@ function buildSnap(): Snap {
   }
   const hereArea = inside ? fieldAreaM2(inside) : null;
   const hereLeft = inside && hereArea != null ? Math.max(0, hereArea - fieldCoveredM2(inside)) : null;
+  const activeLeftM2 = boundaryM2 == null ? null : Math.max(0, boundaryM2 - cuttingM2());
+  const fieldLeftSec = activeLeftM2 == null ? null : secondsFor(activeLeftM2, shown.pace);
 
   return {
     booted: state.booted,
@@ -509,6 +605,7 @@ function buildSnap(): Snap {
     overlapPct: state.overlapPct,
     offsetFt: state.offsetM * FT_PER_M,
     job: state.job,
+    trackMode: state.trackMode,
     countHeadlands: state.countHeadlands,
     equipmentId: state.equipmentId,
     running: state.running,
@@ -519,6 +616,7 @@ function buildSnap(): Snap {
     boundaryMode: state.boundaryMode,
     hasFix: state.hasFix,
     speed,
+    speedFrom: shown.from,
     speedUnit: units === "us" ? "mph" : "km/h",
     accuracy: acc.value,
     accuracyUnit: acc.unit,
@@ -548,6 +646,7 @@ function buildSnap(): Snap {
         sim: f.sim,
         acresM2: f.id === state.activeFieldId ? cuttingM2() : f.acresM2,
         boundaryM2: fieldAreaM2(f),
+        created: f.created,
         updated: f.updated,
         hasAb: f.id === state.activeFieldId ? Boolean(state.ab) : Boolean(f.ab),
         inJob: state.jobIds.includes(f.id),
@@ -557,9 +656,10 @@ function buildSnap(): Snap {
     jobCount,
     jobLeftM2,
     jobLeftSec: jobTimed > 0 ? jobLeftSec : null,
+    fieldLeftSec,
     hereName: inside?.name ?? null,
-    hereLeftSec: hereLeft == null ? null : secondsFor(hereLeft),
-    paceMps: state.paceMps,
+    hereLeftSec: hereLeft == null ? null : secondsFor(hereLeft, shown.pace),
+    paceMps: shown.pace,
     rings,
   };
 }
@@ -597,6 +697,7 @@ function loadField(f: FieldRec): void {
   state.recentStamp.clear();
   state.sessionDistanceM = 0;
   state.movingMs = 0;
+  resetPace();
   state.headland = false;
   state.gpsReady = false;
 }
@@ -627,6 +728,7 @@ function persist(): void {
     overlapM: state.overlapM,
     offsetM: state.offsetM,
     job: state.job,
+    trackMode: state.trackMode,
     countHeadlands: state.countHeadlands,
     equipmentId: state.equipmentId,
     activeFieldId: state.activeFieldId,
@@ -668,10 +770,14 @@ function applyPersisted(data: Persisted): void {
     rememberOverlap(state.widthM * Math.max(0, pct / 100));
   }
   state.offsetM = Number.isFinite(data.offsetM) ? data.offsetM : 0;
-  state.job = data.job ?? "mow";
+  state.job = isJob(data.job) ? data.job : "mow";
+  state.trackMode = data.trackMode === "guide" ? "guide" : "progress";
   state.countHeadlands = Boolean(data.countHeadlands);
   state.equipmentId = validEquipmentId(data.equipmentId);
   state.fields = Array.isArray(data.fields) ? data.fields : [];
+  state.fields.forEach((f, i) => {
+    if (!Number.isFinite(f.created)) f.created = Number.isFinite(f.updated) ? f.updated : i + 1;
+  });
   state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
   state.jobIds = Array.isArray(data.jobIds)
     ? data.jobIds.filter((id) => state.fields.some((f) => f.id === id))
@@ -688,8 +794,13 @@ function validEquipmentId(id: unknown): string | null {
 }
 
 function nextFieldName(): string {
-  const n = state.fields.filter((f) => !f.sim).length + 1;
-  return "Field " + n;
+  let n = state.fields.filter((f) => !f.sim).length;
+  for (const f of state.fields) {
+    if (f.sim) continue;
+    const match = /^Field (\d+)$/.exec(f.name.trim());
+    if (match) n = Math.max(n, Number(match[1]));
+  }
+  return "Field " + (n + 1);
 }
 
 function makePractice(): FieldRec {
@@ -864,9 +975,22 @@ function onPose(
   } else {
     pendingJump = null;
   }
-  if (heading != null && Number.isFinite(heading)) {
-    if (state.source === "practice" || !state.hasFix) state.heading = heading;
-    else state.heading = wrapAngle(state.heading + wrapAngle(heading - state.heading) * 0.45);
+  if (state.source === "practice") {
+    if (heading != null && Number.isFinite(heading)) {
+      if (!state.hasFix) state.heading = heading;
+      else state.heading = wrapAngle(state.heading + wrapAngle(heading - state.heading) * 0.45);
+    }
+  } else if (!rejoining && !relocated && lastRealFixAt) {
+    const dx = raw.x - lastRealX;
+    const dy = raw.y - lastRealY;
+    const dist = Math.hypot(dx, dy);
+    const gapSec = Math.max(0.05, sinceReal / 1000);
+    const seg = dist / gapSec;
+    // Phone compass heading points the handset, not the tractor. Follow the track.
+    if (dist >= 2 && seg >= 0.35 && seg < RIDICULOUS_MPS) {
+      const course = nextTravelHeading(state.heading, dx, dy);
+      if (course != null) state.heading = course;
+    }
   }
   let speedMps = reported != null ? reported : state.speedMps;
   if (!relocated && reported == null && state.source === "gps" && lastRealFixAt && sinceReal > 200 && sinceReal < 8000) {
@@ -881,6 +1005,24 @@ function onPose(
   state.speedMps = speedMps;
   if (speedMps > 0.5 && speedMps < 9) {
     state.paceMps = state.paceMps > 0 ? state.paceMps * 0.92 + speedMps * 0.08 : speedMps;
+  }
+  // The outing average must not replace speedMps. Painting and coast follow the instant reading.
+  if (state.source === "gps" && state.running && !rejoining) {
+    const gapSec = lastRealFixAt ? Math.max(0, sinceReal / 1000) : 0;
+    const distM = lastRealFixAt && !relocated ? Math.hypot(raw.x - lastRealX, raw.y - lastRealY) : null;
+    const next: PaceFold = foldPaceSample(
+      {
+        pace: state.pace,
+        paceShow: state.paceShow,
+        phoneStreak: state.phoneStreak,
+        lastPhoneMps: state.lastPhoneMps,
+      },
+      { distM, gapSec, reportedMps: reported, accuracyM, hasPrevious: lastRealFixAt > 0 },
+    );
+    state.pace = next.pace;
+    state.paceShow = next.paceShow;
+    state.phoneStreak = next.phoneStreak;
+    state.lastPhoneMps = next.lastPhoneMps;
   }
   state.accuracyM = accuracyM;
   state.hasFix = true;
@@ -1062,6 +1204,7 @@ function beginSession(): void {
   state.pauseStarted = state.recording ? null : Date.now();
   state.movingMs = 0;
   state.sessionDistanceM = 0;
+  resetPace();
   state.sessionNew = 0;
   state.sessionOverlap = 0;
   state.overlapKeys = new Set();
@@ -1078,6 +1221,9 @@ function makeVisit(): SessionRec | null {
   if (!state.recording && state.pauseStarted) paused += Date.now() - state.pauseStarted;
   const seconds = state.sessionStarted ? Math.max(0, (Date.now() - state.sessionStarted - paused) / 1000) : 0;
   const avg = state.movingMs > 500 ? state.sessionDistanceM / (state.movingMs / 1000) : 0;
+  const gpsMps = phoneAverageMps(state.pace);
+  const pointsMps = trackAverageMps(state.pace);
+  const gpsVisit = state.source === "gps";
   return {
     id: uid(),
     fieldId: state.activeFieldId,
@@ -1089,7 +1235,19 @@ function makeVisit(): SessionRec | null {
     overlapM2: overlapSessionM2(),
     distanceM: state.sessionDistanceM,
     avgMps: avg,
+    ...(gpsVisit && gpsMps != null ? { gpsMps, gpsSec: state.pace.gpsSec } : {}),
+    ...(gpsVisit && pointsMps != null ? { trackMps: pointsMps, trackSec: state.pace.trackSec } : {}),
+    ...(gpsVisit && (gpsMps != null || pointsMps != null)
+      ? { paceSource: state.paceShow === "points" && pointsMps != null ? ("points" as const) : ("phone" as const) }
+      : {}),
   };
+}
+
+function resetPace(): void {
+  state.pace = emptyPace();
+  state.paceShow = "phone";
+  state.phoneStreak = 0;
+  state.lastPhoneMps = null;
 }
 
 function commitVisits(current: SessionRec | null): void {
@@ -1279,12 +1437,8 @@ function onGps(pos: GeolocationPosition): void {
   }
   const local = toLocal(field.origin, c.longitude, c.latitude);
   const speed = c.speed != null && c.speed >= 0 ? c.speed : null;
-  let heading: number | null = null;
-  if (c.heading != null && !Number.isNaN(c.heading) && (speed ?? 1) > 0.4) {
-    heading = (c.heading * Math.PI) / 180;
-  }
   state.gpsStatus = "fix";
-  onPose(local, heading, speed, c.accuracy ?? 20, pos.timestamp || Date.now());
+  onPose(local, null, speed, c.accuracy ?? 20, pos.timestamp || Date.now());
 }
 
 function onGpsError(err: GeolocationPositionError): void {
@@ -1313,6 +1467,7 @@ export type Scene = {
   origin: LngLat | null;
   hasFix: boolean;
   outlines: XY[][];
+  trackMode: TrackMode;
 };
 
 const scene: Scene = {
@@ -1329,6 +1484,7 @@ const scene: Scene = {
   origin: null,
   hasFix: false,
   outlines: [],
+  trackMode: "progress",
 };
 
 export const engine = {
@@ -1357,6 +1513,7 @@ export const engine = {
     scene.origin = activeField()?.origin ?? null;
     scene.hasFix = state.hasFix;
     scene.outlines = jobOutlines();
+    scene.trackMode = state.trackMode;
     return scene;
   },
   boot(): void {
@@ -1397,7 +1554,10 @@ export const engine = {
     };
     document.addEventListener("pointerup", onPointerUp);
     document.addEventListener("click", onClick);
-    window.addEventListener("pagehide", () => persist());
+    window.addEventListener("pagehide", () => {
+      if (heldCurrent || heldVisits.length > 0) engine.keepOuting();
+      else persist();
+    });
     ensureWakeMedia();
     emitNow();
   },
@@ -1414,7 +1574,8 @@ export const engine = {
     const next = Math.min(80, Math.max(2, ft));
     state.widthM = next * M_PER_FT;
     rememberOverlap(state.overlapM);
-    if (state.covered.size === 0) state.acreScale = acreScale(state.widthM);
+    // A width fix at the start of a pass should recount those first cells. A long cutting keeps its scale.
+    if (state.covered.size === 0 || cuttingM2() < 200) state.acreScale = acreScale(state.widthM);
     persist();
     emitNow();
   },
@@ -1425,6 +1586,11 @@ export const engine = {
   },
   setOffsetFt(ft: number): void {
     state.offsetM = Math.max(-20, Math.min(20, ft)) * M_PER_FT;
+    persist();
+    emitNow();
+  },
+  setTrackMode(mode: TrackMode): void {
+    state.trackMode = mode === "guide" ? "guide" : "progress";
     persist();
     emitNow();
   },
@@ -1467,6 +1633,7 @@ export const engine = {
     }
     loadField(f);
     if (f.sim) f.origin = { ...PRACTICE_ORIGIN };
+    snapshotField(f);
     state.source = "practice";
     state.running = true;
     state.recording = true;
@@ -1481,11 +1648,14 @@ export const engine = {
     persist();
   },
   startGps(fieldId?: string): void {
+    if (!state.running && (heldCurrent || heldVisits.length > 0)) this.keepOuting();
     let f = fieldId ? state.fields.find((x) => x.id === fieldId && !x.sim) : undefined;
     if (!f) f = preferredRealField();
+    let createdNow = false;
     if (!f) {
       f = makeRealField();
       state.fields.unshift(f);
+      createdNow = true;
     }
     if (f.sim) return;
 
@@ -1510,6 +1680,8 @@ export const engine = {
       if (leaving) pendingVisits.push(leaving);
     }
     syncActive();
+    if (createdNow) outingNewIds.add(f.id);
+    else snapshotField(f);
 
     const watchAlive = state.running && state.source === "gps" && watchId !== 0;
     if (!watchAlive) stopLoops();
@@ -1539,9 +1711,11 @@ export const engine = {
     say(
       continuing
         ? "Continuing " + f.name + ". Coverage is still on the map."
-        : f.ab
-          ? "Starting " + f.name + ". Guidance restored."
-          : "Starting " + f.name + ". Tap Set A when you are lined up.",
+        : state.trackMode === "progress"
+          ? "Starting " + f.name + ". The field stays on the map."
+          : f.ab
+            ? "Starting " + f.name + ". Guidance restored."
+            : "Starting " + f.name + ". Tap Set A when you are lined up.",
     );
     persist();
     emitNow();
@@ -1738,6 +1912,7 @@ export const engine = {
     f.boundaryClosed = true;
     f.updated = Date.now();
     state.fields.unshift(f);
+    if (state.running) outingNewIds.add(f.id);
     if (!state.jobIds.includes(f.id)) state.jobIds.push(f.id);
     say(f.name + " is in the job. Outline the next field, or go back.");
     persist();
@@ -1763,6 +1938,76 @@ export const engine = {
     }
     persist();
     emitNow();
+  },
+  /** Stop GPS and hold the outing until Save or Don't save. */
+  finishForReview(): SessionRec | null {
+    syncActive();
+    const current = makeVisit();
+    const shown = current ?? pendingVisits[pendingVisits.length - 1] ?? null;
+    heldCurrent = current;
+    heldVisits = pendingVisits.splice(0, pendingVisits.length);
+    state.running = false;
+    state.auto = false;
+    state.boundaryMode = false;
+    state.recording = true;
+    state.sessionStarted = null;
+    state.pauseStarted = null;
+    stopLoops();
+    persist();
+    emitNow();
+    return shown;
+  },
+  keepOuting(): void {
+    const visits = heldVisits;
+    const current = heldCurrent;
+    heldVisits = [];
+    heldCurrent = null;
+    pendingVisits = visits;
+    commitVisits(current);
+    clearOutingHold();
+    persist();
+    emitNow();
+  },
+  discardOuting(): void {
+    for (const id of outingNewIds) {
+      state.fields = state.fields.filter((f) => f.id !== id);
+      state.jobIds = state.jobIds.filter((x) => x !== id);
+    }
+    for (const [id, backup] of outingBackup) {
+      const f = state.fields.find((x) => x.id === id);
+      if (!f) continue;
+      f.path = backup.path;
+      f.coveredB64 = backup.coveredB64;
+      f.acresM2 = backup.acresM2;
+      f.boundary = backup.boundary;
+      f.boundaryClosed = backup.boundaryClosed;
+      f.pose = backup.pose;
+    }
+    if (state.activeFieldId && !state.fields.some((f) => f.id === state.activeFieldId)) {
+      state.activeFieldId = state.fields.find((f) => !f.sim)?.id ?? state.fields[0]?.id ?? null;
+    }
+    const next = activeField();
+    if (next) loadField(next);
+    else {
+      state.activeFieldId = null;
+      state.path = [];
+      state.covered = new Set();
+      state.boundary = [];
+      state.boundaryClosed = false;
+      state.pointA = null;
+      state.ab = null;
+      state.hasFix = false;
+    }
+    pendingVisits = [];
+    clearOutingHold();
+    persist();
+    emitNow();
+  },
+  /** Visits waiting on the save / don't-save screen. */
+  outingReview(): SessionRec[] {
+    const all = [...heldVisits];
+    if (heldCurrent) all.push(heldCurrent);
+    return all;
   },
   endSession(): SessionRec | null {
     const current = makeVisit();
@@ -1804,6 +2049,7 @@ export const engine = {
       overlapM: state.overlapM,
       offsetM: state.offsetM,
       job: state.job,
+      trackMode: state.trackMode,
       countHeadlands: state.countHeadlands,
       equipmentId: state.equipmentId,
       activeFieldId: state.activeFieldId,

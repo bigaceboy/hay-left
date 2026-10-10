@@ -27,6 +27,37 @@ export function wrapAngle(a: number): number {
   return n - Math.PI;
 }
 
+/**
+ * Heading along a GPS segment. 0 is north and positive is toward east,
+ * matching x += sin(heading) and y += cos(heading).
+ * A move under 2 m returns null so a parked fix does not spin the tractor.
+ */
+export function nextTravelHeading(current: number, dx: number, dy: number): number | null {
+  const dist = Math.hypot(dx, dy);
+  if (!(dist >= 2)) return null;
+  const course = Math.atan2(dx, dy);
+  const gain = dist >= 8 ? 0.85 : 0.62;
+  return wrapAngle(current + wrapAngle(course - current) * gain);
+}
+
+/** World-meter camera shift that keeps the ground under a moving finger. */
+export function panForFinger(
+  panX: number,
+  panY: number,
+  dx: number,
+  dy: number,
+  ppm: number,
+  rot: number,
+): { x: number; y: number } {
+  if (!(ppm > 0)) return { x: panX, y: panY };
+  const cos = Math.cos(rot);
+  const sin = Math.sin(rot);
+  return {
+    x: panX + (-dx * cos + dy * sin) / ppm,
+    y: panY + (dx * sin + dy * cos) / ppm,
+  };
+}
+
 export function toLocal(origin: LngLat, lng: number, lat: number): XY {
   const mPerLng = M_PER_DEG_LAT * Math.cos((origin.lat * Math.PI) / 180);
   return {

@@ -659,6 +659,186 @@ export const EQUIPMENT: Machine[] = [
     inch(69),
     "Tooth-to-tooth 69 in. Outside flare 82 in. Rancher, Signature, and Premium share this pickup.",
   ),
+
+  // Plows store bottoms times the narrow published cut. Use + for a wider setting.
+  row(
+    "jd-3710-6",
+    "John Deere",
+    "3710 6-bottom",
+    ["plow"],
+    ft(7),
+    "Drawn on-land 3710. Deere lists 6 bottoms and an on-land cut of 14 to 22 in. Stored as 6 × 14 in. 16 in and 18 in bottoms are also offered.",
+  ),
+  row(
+    "jd-3710-7",
+    "John Deere",
+    "3710 7-bottom",
+    ["plow"],
+    ft(0, 98),
+    "Drawn on-land 3710. Deere lists 7 bottoms and an on-land cut of 14 to 22 in. Stored as 7 × 14 in.",
+  ),
+  row(
+    "jd-3710-8",
+    "John Deere",
+    "3710 8-bottom",
+    ["plow"],
+    ft(0, 112),
+    "Drawn on-land 3710. Deere lists 8 bottoms and an on-land cut of 14 to 22 in. Stored as 8 × 14 in.",
+  ),
+
+  row(
+    "jd-637-29",
+    "John Deere",
+    "637 disk 29 ft 3 in",
+    ["till"],
+    ft(29, 3),
+    "Operator manual OMN300481 lists an 8.9 m (29 ft 3 in) folding width among the 637 configurations.",
+  ),
+  row(
+    "ci-335vt-22",
+    "Case IH",
+    "True-Tandem 335 VT 22",
+    ["till"],
+    ft(22, 2),
+    "Case IH brochure tillage width 22 ft 2 in (6.8 m) for the 22 ft model.",
+  ),
+  row(
+    "ci-335vt-34",
+    "Case IH",
+    "True-Tandem 335 VT 34",
+    ["till"],
+    ft(34, 1),
+    "Case IH brochure tillage width 34 ft 1 in (10.4 m) for the 34 ft model.",
+  ),
+  row(
+    "jd-2210-40",
+    "John Deere",
+    "2210 Level-lift 40 ft",
+    ["till"],
+    40.1,
+    "Published minimum working width 40.10 ft on the 2210 Level-lift 40.1 ft field cultivator.",
+  ),
+  row(
+    "ci-tm255",
+    "Case IH",
+    "Tiger-Mate 255",
+    ["till"],
+    ft(22, 2),
+    "Case IH field-cultivator page lists the family from 22 ft 2 in to 60 ft 2 in. Set to the narrow end. Use + for your size.",
+  ),
+  row(
+    "ci-465",
+    "Case IH",
+    "Speed-Tiller 465",
+    ["till"],
+    5.7,
+    "Case IH lists rigid mounted widths from 5.7 ft to 18 ft. Set to the narrow end.",
+  ),
+  row(
+    "ci-475",
+    "Case IH",
+    "Speed-Tiller 475",
+    ["till"],
+    13,
+    "Case IH lists trailing widths from 13 ft to 41 ft. Set to the narrow end.",
+  ),
+  row(
+    "ci-ft600",
+    "Case IH",
+    "Flex-Till 600",
+    ["till"],
+    ft(26, 3),
+    "Case IH chisel-plow page lists working widths from 26 ft 3 in to 62 ft. Set to the narrow end. Shank spacing is 9 or 12 in.",
+  ),
+
+  row("jd-1590-10", "John Deere", "1590 10 ft", ["seed"], 10, "No-till drill working width 10 ft. Deere also offers 15 and 20 ft."),
+  row("jd-1590-15", "John Deere", "1590 15 ft", ["seed"], 15, "No-till drill working width 15 ft. Opener spacing 7.5, 15, or 20 in."),
+  row("jd-1590-20", "John Deere", "1590 20 ft", ["seed"], 20, "No-till drill working width 20 ft. Opener spacing 7.5, 15, or 20 in."),
+  row(
+    "jd-1765-8",
+    "John Deere",
+    "1765 8-row 30",
+    ["seed"],
+    20,
+    "Dealer spec lists the 1765 in 8- and 12-row, 30 in spacing. Width is 8 × 30 in.",
+  ),
+  row(
+    "jd-1775nt-12",
+    "John Deere",
+    "1775NT 12-row 30",
+    ["seed"],
+    30,
+    "Dealer spec: 12 rows at 30 in. Width is 12 × 30 in.",
+  ),
+  row(
+    "jd-1775nt-16",
+    "John Deere",
+    "1775NT 16-row 30",
+    ["seed"],
+    40,
+    "Dealer spec: 16 rows at 30 in. Width is 16 × 30 in.",
+  ),
+  row(
+    "ci-1245-12",
+    "Case IH",
+    "1245 12-row 30",
+    ["seed"],
+    30,
+    "Case IH lists the 1245 in 12- or 16-row, 30 in spacing. Width is 12 × 30 in.",
+  ),
+  row(
+    "ci-1245-16",
+    "Case IH",
+    "1245 16-row 30",
+    ["seed"],
+    40,
+    "Case IH lists the 1245 in 12- or 16-row, 30 in spacing. Width is 16 × 30 in.",
+  ),
+
+  row(
+    "jd-630fd",
+    "John Deere",
+    "630FD",
+    ["harvest"],
+    meters(9.15),
+    "Brochure cutting width 9.15 m on the 30 ft HydraFlex draper.",
+  ),
+  row(
+    "jd-635fd",
+    "John Deere",
+    "635FD",
+    ["harvest"],
+    meters(10.7),
+    "Brochure cutting width 10.70 m on the 35 ft HydraFlex draper.",
+  ),
+  row(
+    "jd-640fd",
+    "John Deere",
+    "640FD",
+    ["harvest"],
+    meters(12.2),
+    "Brochure cutting width 12.20 m on the 40 ft HydraFlex draper.",
+  ),
+  row("ci-3020-20", "Case IH", "3020 20 ft", ["harvest"], 20, "Case IH header sheet cutting width 20 ft (6.1 m) on the 3020 TerraFlex."),
+  row("ci-3020-25", "Case IH", "3020 25 ft", ["harvest"], 25, "Case IH header sheet cutting width 25 ft (7.62 m) on the 3020 TerraFlex."),
+  row("ci-3020-30", "Case IH", "3020 30 ft", ["harvest"], 30, "Case IH header sheet cutting width 30 ft (9.14 m) on the 3020 TerraFlex."),
+  row("ci-3020-35", "Case IH", "3020 35 ft", ["harvest"], 35, "Case IH header sheet cutting width 35 ft (10.6 m) on the 3020 TerraFlex."),
+  row(
+    "macdon-fd235",
+    "MacDon",
+    "FD235",
+    ["harvest"],
+    35,
+    "Case IH header sheet lists the FD2 FlexDraper FD235 cutting width as 35 ft (10.6 m).",
+  ),
+  row(
+    "macdon-fd240",
+    "MacDon",
+    "FD240",
+    ["harvest"],
+    40,
+    "Case IH header sheet lists the FD2 FlexDraper FD240 cutting width as 40 ft (12.2 m).",
+  ),
 ];
 
 export function formatWidth(n: number): string {
@@ -689,9 +869,17 @@ export function machinesFor(job: Job, query: string): Machine[] {
     });
 }
 
+const NOUN: Record<Job, string> = {
+  mow: "mower",
+  rake: "rake",
+  ted: "tedder",
+  bale: "baler",
+  plow: "plow",
+  till: "tiller",
+  seed: "seeder",
+  harvest: "header",
+};
+
 export function jobNoun(job: Job): string {
-  if (job === "mow") return "mower";
-  if (job === "ted") return "tedder";
-  if (job === "bale") return "baler";
-  return "rake";
+  return NOUN[job] ?? "implement";
 }

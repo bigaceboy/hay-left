@@ -35,7 +35,7 @@ export function MachinePicker({ snap, onClose }: { snap: Snap; onClose: () => vo
           />
           <p className="text-sm text-muted">
             {rows.length} {noun}
-            {rows.length === 1 ? "" : "s"}. The list follows Mow, Rake, Ted, and Bale. A range starts at the narrow published width.
+            {rows.length === 1 ? "" : "s"}. The list follows the activity you picked. A range starts at the narrow published width. Plow width is bottoms times that cut.
           </p>
           {chosen && (
             <button
@@ -67,7 +67,7 @@ export function MachinePicker({ snap, onClose }: { snap: Snap; onClose: () => vo
             ))}
           </ul>
           <p className="text-sm text-muted">
-            Widths are published cutting, raking, tedding, or pickup widths. Baler width is the pickup, not the bale size. Overlap stays on the dial. If your model is missing, set the width by hand.
+            Widths are published cutting, raking, tedding, pickup, plow, tillage, seeding, or header widths. Baler width is the pickup, not the bale size. Overlap stays on the dial. If your model is missing, set the width by hand.
           </p>
         </div>
       </div>

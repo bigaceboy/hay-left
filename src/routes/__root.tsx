@@ -3,7 +3,7 @@ import { AuthProvider } from "@/lib/auth/provider";
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
 import appCss from "../styles.css?url";
 
-const APP_NAME = "HayLine";
+const APP_NAME = "Farm GPS";
 
 export const Route = createRootRoute({
   head: () => ({
@@ -11,7 +11,7 @@ export const Route = createRootRoute({
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" },
       { title: APP_NAME },
-      { name: "description", content: "Tractor field guidance for hay. AB lightbar, parallel passes, and acres mowed." },
+      { name: "description", content: "Tractor GPS for the field. Live acres and time left, plus an AB lightbar when you want a straight pass." },
       { name: "theme-color", content: "#0c110e" },
       { name: "apple-mobile-web-app-capable", content: "yes" },
       { name: "mobile-web-app-capable", content: "yes" },

@@ -2,11 +2,10 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, LocateFixed, Minus, Plus } from "lucide-react";
 import { engine, type PlanRing, type Snap } from "@/lib/engine";
 import { fromLocal, polygonArea, toLocal, type LngLat, type Units, type XY } from "@/lib/geo";
+import { tilePatch, type TileEntry } from "@/lib/imagery";
 
-const TILE = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile";
 const M_PER_DEG = 111320;
 
-type TileEntry = { img: HTMLImageElement; ok: boolean };
 const tileCache = new Map<string, TileEntry>();
 
 function mppAt(lat: number, z: number): number {
@@ -26,24 +25,6 @@ function tileToLngLat(x: number, y: number, z: number): LngLat {
   const lng = (x / n) * 360 - 180;
   const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
   return { lng, lat };
-}
-
-function requestTile(z: number, x: number, y: number): TileEntry {
-  const key = z + "/" + y + "/" + x;
-  const hit = tileCache.get(key);
-  if (hit) return hit;
-  if (tileCache.size > 80) {
-    const first = tileCache.keys().next().value;
-    if (first) tileCache.delete(first);
-  }
-  const img = new Image();
-  const entry: TileEntry = { img, ok: false };
-  img.onload = () => {
-    entry.ok = true;
-  };
-  img.src = TILE + "/" + z + "/" + y + "/" + x;
-  tileCache.set(key, entry);
-  return entry;
 }
 
 function toScreen(ll: LngLat, center: LngLat, z: number, w: number, h: number): { x: number; y: number } {
@@ -216,26 +197,27 @@ export function FieldPlan({
       const dpr = canvas.width / w;
       const center = centerRef.current;
       const z = zoomRef.current;
+      const tileZ = Math.max(14, Math.min(19, Math.round(z)));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.fillStyle = "#1c2a18";
       ctx.fillRect(0, 0, w, h);
       const nw = toLngLat(0, 0, center, z, w, h);
       const se = toLngLat(w, h, center, z, w, h);
-      const a = lngLatToTile(nw.lng, nw.lat, z);
-      const b = lngLatToTile(se.lng, se.lat, z);
+      const a = lngLatToTile(nw.lng, nw.lat, tileZ);
+      const b = lngLatToTile(se.lng, se.lat, tileZ);
       const x0 = Math.floor(Math.min(a.x, b.x)) - 1;
       const x1 = Math.floor(Math.max(a.x, b.x)) + 1;
       const y0 = Math.floor(Math.min(a.y, b.y)) - 1;
       const y1 = Math.floor(Math.max(a.y, b.y)) + 1;
       for (let tx = x0; tx <= x1; tx++) {
         for (let ty = y0; ty <= y1; ty++) {
-          const tile = requestTile(z, tx, ty);
-          if (!tile.ok) continue;
-          const tnw = tileToLngLat(tx, ty, z);
-          const tse = tileToLngLat(tx + 1, ty + 1, z);
+          const tile = tilePatch(tileCache, 80, tileZ, tx, ty);
+          if (!tile) continue;
+          const tnw = tileToLngLat(tx, ty, tileZ);
+          const tse = tileToLngLat(tx + 1, ty + 1, tileZ);
           const p0 = toScreen(tnw, center, z, w, h);
           const p1 = toScreen(tse, center, z, w, h);
-          ctx.drawImage(tile.img, p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
+          ctx.drawImage(tile.img, tile.sx, tile.sy, tile.sw, tile.sh, p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
         }
       }
       const paintRing = (pts: LngLat[], fill: string, stroke: string, nameText: string) => {

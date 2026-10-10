@@ -16,12 +16,20 @@ import { engine, type Job, type SessionRec, type Snap } from "@/lib/engine";
 import { formatWidth, jobNoun, machineById } from "@/lib/equipment";
 import { M_PER_FT, areaOf, lengthOf, mpsToKmh, mpsToMph, type Units } from "@/lib/geo";
 
-const JOBS: { id: Job; label: string }[] = [
-  { id: "mow", label: "Mow" },
-  { id: "rake", label: "Rake" },
-  { id: "ted", label: "Ted" },
-  { id: "bale", label: "Bale" },
+const JOBS: { id: Job; label: string; season: string; done: string }[] = [
+  { id: "mow", label: "Mow", season: "Mowed this year", done: "Mowed" },
+  { id: "rake", label: "Rake", season: "Raked this year", done: "Raked" },
+  { id: "ted", label: "Ted", season: "Tedded this year", done: "Tedded" },
+  { id: "bale", label: "Bale", season: "Baled this year", done: "Baled" },
+  { id: "plow", label: "Plow", season: "Plowed this year", done: "Plowed" },
+  { id: "till", label: "Till", season: "Tilled this year", done: "Tilled" },
+  { id: "seed", label: "Seed", season: "Seeded this year", done: "Seeded" },
+  { id: "harvest", label: "Harvest", season: "Harvested this year", done: "Harvested" },
 ];
+
+function jobMeta(job: Job): (typeof JOBS)[number] {
+  return JOBS.find((row) => row.id === job) ?? JOBS[0];
+}
 
 const PRESETS = [5, 6, 7, 9, 10, 12, 15];
 
@@ -72,6 +80,91 @@ function speedText(mps: number, units: Units): string {
   return v.toFixed(1);
 }
 
+function pacePhrase(snap: Snap): string {
+  const unit = snap.units === "us" ? "mph" : "km/h";
+  const text = speedText(snap.paceMps, snap.units) + " " + unit;
+  return snap.speedFrom === "points" ? text + " from points" : text;
+}
+
+function speedTile(mps: number | null, units: Units): string {
+  if (mps == null) return "—";
+  return speedText(mps, units) + (units === "us" ? " mph" : " km/h");
+}
+
+function blendedSpeed(rows: SessionRec[], kind: "gps" | "track"): number | null {
+  let weighted = 0;
+  let sec = 0;
+  for (const row of rows) {
+    const mps = kind === "gps" ? row.gpsMps : row.trackMps;
+    const sampleSec = kind === "gps" ? row.gpsSec : row.trackSec;
+    if (mps == null || sampleSec == null || !(sampleSec > 0)) continue;
+    weighted += mps * sampleSec;
+    sec += sampleSec;
+  }
+  if (!(sec > 0)) return null;
+  return weighted / sec;
+}
+
+function sessionSpeed(row: SessionRec, units: Units): string {
+  const unit = units === "us" ? "mph" : "km/h";
+  if (row.gpsMps == null && row.trackMps == null) return speedText(row.avgMps, units) + " " + unit;
+  const phone = row.gpsMps == null ? "—" : speedText(row.gpsMps, units);
+  const points = row.trackMps == null ? "—" : speedText(row.trackMps, units);
+  return "phone " + phone + " · points " + points + " " + unit;
+}
+
+function fieldWorkLine(snap: Snap, fieldId: string, sim: boolean): string {
+  if (sim) return "";
+  const rows = snap.sessions.filter((row) => row.fieldId === fieldId);
+  const live = Boolean(snap.running && snap.fieldId === fieldId && snap.elapsedSec > 0);
+  const savedSec = rows.reduce((sum, row) => sum + (Number.isFinite(row.seconds) ? row.seconds : 0), 0);
+  const phone = blendedSpeed(rows, "gps");
+  const points = blendedSpeed(rows, "track");
+  let avgSec = 0;
+  let avgWeighted = 0;
+  for (const row of rows) {
+    if (!(row.seconds > 0) || !Number.isFinite(row.avgMps)) continue;
+    avgWeighted += row.avgMps * row.seconds;
+    avgSec += row.seconds;
+  }
+  const avg = avgSec > 0 ? avgWeighted / avgSec : null;
+  const unit = snap.units === "us" ? "mph" : "km/h";
+  let speed = "";
+  if (phone != null || points != null) {
+    const phoneText = phone == null ? "—" : speedText(phone, snap.units);
+    const pointsText = points == null ? "—" : speedText(points, snap.units);
+    speed = "phone " + phoneText + " · points " + pointsText + " " + unit;
+  } else if (avg != null) {
+    speed = speedText(avg, snap.units) + " " + unit;
+  } else if (live && snap.paceMps > 0) {
+    speed = pacePhrase(snap);
+  }
+  const dist = rows.reduce((sum, row) => sum + (Number.isFinite(row.distanceM) ? row.distanceM : 0), 0);
+  const parts: string[] = [];
+  if (live && savedSec <= 0) parts.push("This outing " + clock(snap.elapsedSec));
+  else if (savedSec > 0 || live) {
+    parts.push(clock(savedSec + (live ? snap.elapsedSec : 0)) + (live && savedSec > 0 ? " with this outing" : ""));
+  }
+  if (speed) parts.push(speed);
+  if (dist > 20) parts.push(lenText(dist, snap.units));
+  if (rows.length > 0) parts.push(rows.length + (rows.length === 1 ? " outing" : " outings"));
+  const ring = snap.rings.find((item) => item.id === fieldId);
+  const leftM2 = ring?.boundaryM2 != null ? ring.boundaryM2 - ring.coveredM2 : 0;
+  if (ring?.leftSec != null && leftM2 > 1) parts.push(leftLabel(ring.leftSec) + " left");
+  if (parts.length === 0) return "No saved outing yet";
+  return parts.join(" · ");
+}
+
+function paceShownLine(rows: SessionRec[]): string | null {
+  const marks = rows
+    .map((row) => row.paceSource)
+    .filter((mark): mark is "phone" | "points" => mark === "phone" || mark === "points");
+  if (marks.length === 0) return null;
+  if (marks.every((mark) => mark === "points")) return "On screen while you drove: from the points.";
+  if (marks.every((mark) => mark === "phone")) return "On screen while you drove: phone GPS.";
+  return "On screen, each field used whichever reading was steadier.";
+}
+
 export function HaylineApp() {
   const snap = useSnap();
   const [view, setView] = useState<View>("home");
@@ -117,7 +210,9 @@ export function HaylineApp() {
             engine.startGps();
             openWork();
           }}
+          onReturn={openWork}
           onPractice={() => {
+            if (snap.running && snap.source === "gps") return;
             engine.startPractice();
             openWork();
           }}
@@ -138,12 +233,16 @@ export function HaylineApp() {
       {view === "work" && (
         <Work
           snap={snap}
+          onBack={() => setView("home")}
           onEnd={() => {
-            const rec = engine.endSession();
+            const rec = engine.finishForReview();
             if (rec) {
               setRecap(rec);
               setView("recap");
-            } else setView("home");
+            } else {
+              engine.keepOuting();
+              setView("home");
+            }
           }}
           onSwitch={() => {
             engine.pauseField();
@@ -206,10 +305,22 @@ export function HaylineApp() {
         <Recap
           snap={snap}
           recap={recap}
-          onDone={() => setView("home")}
+          visits={engine.outingReview()}
+          onSave={() => {
+            engine.keepOuting();
+            setView("home");
+          }}
+          onDiscard={() => {
+            engine.discardOuting();
+            setRecap(null);
+            setView("home");
+          }}
           onAgain={() => {
-            if (recap.fieldId && snap.fields.some((f) => f.id === recap.fieldId && f.sim)) engine.startPractice();
-            else engine.startGps(recap.fieldId);
+            const practice = recap.fieldId && snap.fields.some((f) => f.id === recap.fieldId && f.sim);
+            if (practice) {
+              engine.keepOuting();
+              engine.startPractice();
+            } else engine.startGps(recap.fieldId);
             openWork();
           }}
         />
@@ -276,17 +387,36 @@ function WakeNotice({ wake }: { wake: Snap["wake"] }) {
   return null;
 }
 
+function fieldNumbers(fields: Snap["fields"]): Map<string, number> {
+  const real = fields.filter((f) => !f.sim).sort((a, b) => a.created - b.created || a.name.localeCompare(b.name));
+  const map = new Map<string, number>();
+  real.forEach((f, i) => map.set(f.id, i + 1));
+  return map;
+}
+
+function FieldBadge({ n }: { n: number }) {
+  return (
+    <span className="inline-flex h-7 min-w-7 shrink-0 items-center justify-center rounded-full bg-amber px-1.5 text-sm font-semibold text-amber-ink">
+      {n}
+    </span>
+  );
+}
+
 function NamedFieldButton({
   id,
   name,
   detail,
+  stats,
   action,
+  number,
   onOpen,
 }: {
   id: string;
   name: string;
   detail: string;
+  stats?: string;
   action: string;
+  number?: number;
   onOpen: () => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -332,9 +462,13 @@ function NamedFieldButton({
         onClick={onOpen}
         className="flex min-h-14 w-full items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3 py-3 text-left"
       >
-        <span className="min-w-0">
-          <span className="block truncate font-semibold">{name}</span>
-          <span className="block text-sm text-muted">{detail}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          {number != null && <FieldBadge n={number} />}
+          <span className="min-w-0">
+            <span className="block truncate font-semibold">{name}</span>
+            <span className="block text-sm text-muted">{detail}</span>
+            {stats ? <span className="mt-0.5 block text-sm text-muted">{stats}</span> : null}
+          </span>
         </span>
         <span className="shrink-0 text-sm font-semibold text-amber">{action}</span>
       </button>
@@ -406,6 +540,7 @@ function WorkRename({ fieldId, fieldName }: { fieldId: string | null; fieldName:
 function Home({
   snap,
   onGps,
+  onReturn,
   onPractice,
   onOpenField,
   onFields,
@@ -415,6 +550,7 @@ function Home({
 }: {
   snap: Snap;
   onGps: () => void;
+  onReturn: () => void;
   onPractice: () => void;
   onOpenField: (id: string, sim: boolean) => void;
   onFields: () => void;
@@ -423,12 +559,20 @@ function Home({
   onRig: () => void;
 }) {
   const [machinesOpen, setMachinesOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
+  const activity = jobMeta(snap.job);
   const widthShown = snap.units === "us" ? snap.widthFt : snap.widthFt * M_PER_FT;
   const widthUnit = snap.units === "us" ? "ft" : "m";
   const chosen = machineById(snap.equipmentId);
   const chosenHere = chosen ? chosen.jobs.includes(snap.job) : false;
   const adjusted = chosen ? Math.abs(snap.widthFt - chosen.widthFt) > 0.05 : false;
-  const listed = [...snap.fields].sort((a, b) => Number(b.inJob) - Number(a.inJob) || b.updated - a.updated);
+  const numbers = fieldNumbers(snap.fields);
+  const listed = [...snap.fields].sort(
+    (a, b) => Number(b.inJob) - Number(a.inJob) || (numbers.get(a.id) ?? 99) - (numbers.get(b.id) ?? 99),
+  );
+  const progress = snap.trackMode !== "guide";
+  const modeName = progress ? "GPS Progress" : "GPS Guide";
+  const gpsRunning = snap.running && snap.source === "gps";
   return (
     <>
     <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto px-4 pt-6 safe-b">
@@ -436,10 +580,12 @@ function Home({
         <div>
           <p className="flex items-center gap-2 text-sm font-semibold text-amber">
             <img src="/favicon.png" alt="" className="size-8 rounded-md" />
-            HayLine
+            Farm GPS
           </p>
           <h1 className="mt-1 text-3xl font-semibold tracking-tight">Field guidance</h1>
-          <p className="mt-1 text-sm text-muted">Straight AB passes and acres mowed, on the phone you already mount in the cab.</p>
+          <p className="mt-1 text-sm text-muted">
+            GPS Progress counts acres and time while the field stays put. GPS Guide is the lightbar when you want a straight pass.
+          </p>
         </div>
         <button
           type="button"
@@ -452,17 +598,31 @@ function Home({
       </header>
 
       <section className="mt-5 rounded-2xl border border-line bg-surface px-4 py-4">
-        <p className="text-sm text-muted">Mowed this year</p>
+        <p className="text-sm text-muted">{activity.season}</p>
         <p className="num mt-1 text-6xl">
           {areaText(snap.seasonM2, snap.units)}
           <span className="ml-2 text-2xl text-muted">{areaUnit(snap.units)}</span>
         </p>
       </section>
 
+      <section className="mt-3">
+        <button
+          type="button"
+          onClick={() => setActivityOpen(true)}
+          className="flex min-h-16 w-full items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-4 py-3 text-left"
+        >
+          <span>
+            <span className="block text-sm text-muted">Activity</span>
+            <span className="block text-2xl font-semibold">{activity.label}</span>
+          </span>
+          <ChevronRight className="size-5 shrink-0" />
+        </button>
+      </section>
+
       <section className="mt-4">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold text-muted">Implement width</h2>
-          <p className="text-sm text-muted">{snap.job === "mow" ? "Mower" : JOBS.find((j) => j.id === snap.job)?.label}</p>
+          <p className="text-sm text-muted">{activity.label}</p>
         </div>
         <button
           type="button"
@@ -511,40 +671,66 @@ function Home({
           ))}
         </div>
         <OverlapPicker snap={snap} />
-        <div className="mt-3 grid grid-cols-4 gap-2">
-          {JOBS.map((job) => (
-            <button
-              key={job.id}
-              type="button"
-              onClick={() => engine.setJob(job.id)}
-              className={
-                "h-11 rounded-xl border text-sm font-semibold " +
-                (snap.job === job.id
-                  ? "border-transparent bg-green text-green-ink"
-                  : "border-line bg-surface text-fg")
-              }
-            >
-              {job.label}
-            </button>
-          ))}
+      </section>
+
+      <section className="mt-5">
+        <h2 className="text-sm font-semibold text-muted">GPS mode</h2>
+        <div className="mt-2 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => engine.setTrackMode("progress")}
+            className={
+              "min-h-16 rounded-xl border px-3 py-2 text-left " +
+              (progress ? "border-transparent bg-green text-green-ink" : "border-line bg-surface text-fg")
+            }
+          >
+            <span className="block text-sm font-semibold">GPS Progress</span>
+            <span className={"mt-0.5 block text-xs " + (progress ? "text-green-ink/80" : "text-muted")}>
+              Acres, time left, and the route
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => engine.setTrackMode("guide")}
+            className={
+              "min-h-16 rounded-xl border px-3 py-2 text-left " +
+              (!progress ? "border-transparent bg-green text-green-ink" : "border-line bg-surface text-fg")
+            }
+          >
+            <span className="block text-sm font-semibold">GPS Guide</span>
+            <span className={"mt-0.5 block text-xs " + (!progress ? "text-green-ink/80" : "text-muted")}>
+              Lightbar and AB line
+            </span>
+          </button>
         </div>
       </section>
 
-      <div className="mt-5 grid gap-2">
+      <div className="mt-4 grid gap-2">
+        {gpsRunning && (
+          <div className="rounded-2xl border border-green bg-surface px-4 py-3">
+            <p className="font-semibold">Tracking is still running</p>
+            <p className="mt-1 text-sm text-muted">
+              {(snap.fieldName ?? "This field") +
+                " keeps counting while you change the width or overlap. Return continues the same route."}
+            </p>
+          </div>
+        )}
         <button
           type="button"
-          onClick={onGps}
+          onClick={gpsRunning ? onReturn : onGps}
           className="flex h-14 items-center justify-center gap-2 rounded-xl bg-green text-base font-semibold text-green-ink"
         >
           <Play className="size-5" />
-          Start GPS
+          {gpsRunning ? "Back to " + modeName : "Start " + modeName}
         </button>
         <p className="text-center text-sm text-muted">
-          {snap.jobCount > 0
-            ? "Starts the job on " + (snap.continueName ?? "the outlined fields")
-            : snap.continueName
-              ? "Continues " + snap.continueName
-              : "Starts a new field when the fix locks"}
+          {gpsRunning
+            ? "GPS stays on. End the run from the map when you are done."
+            : snap.jobCount > 0
+              ? "Starts the job on " + (snap.continueName ?? "the outlined fields")
+              : snap.continueName
+                ? "Continues " + snap.continueName
+                : "Starts a new field when the fix locks"}
         </p>
         <button
           type="button"
@@ -557,9 +743,10 @@ function Home({
         <button
           type="button"
           onClick={onPractice}
+          disabled={gpsRunning}
           className="flex h-12 items-center justify-center rounded-xl border border-line bg-surface-2 text-sm font-semibold"
         >
-          Practice drive
+          {gpsRunning ? "End the GPS run before practice" : "Practice drive"}
         </button>
       </div>
 
@@ -572,7 +759,7 @@ function Home({
           <p className="text-sm text-muted">
             {snap.jobLeftSec == null
               ? "Time left shows once the tractor is moving."
-              : leftLabel(snap.jobLeftSec) + " at " + speedText(snap.paceMps, snap.units) + " " + (snap.units === "us" ? "mph" : "km/h")}
+              : leftLabel(snap.jobLeftSec) + " at " + pacePhrase(snap)}
           </p>
         </section>
       )}
@@ -595,6 +782,7 @@ function Home({
                 key={f.id}
                 id={f.id}
                 name={f.name}
+                number={f.sim ? undefined : numbers.get(f.id)}
                 detail={
                   areaText(f.acresM2, snap.units) +
                   " " +
@@ -604,6 +792,7 @@ function Home({
                   (f.hasAb ? " · AB saved" : "") +
                   (f.inJob ? " · In this job" : "")
                 }
+                stats={fieldWorkLine(snap, f.id, f.sim)}
                 action={f.sim ? "Practice" : f.acresM2 > 1 ? "Continue" : "Begin"}
                 onOpen={() => onOpenField(f.id, f.sim)}
               />
@@ -620,22 +809,85 @@ function Home({
         Guidance only — you still drive. Phone GPS is usually 10–15 ft, enough to hold a hay swath, not a crop row. Works with no cell signal once the page is open.
       </p>
     </main>
+    {activityOpen && (
+      <ActivitySheet
+        job={snap.job}
+        onClose={() => setActivityOpen(false)}
+        onPick={(job) => {
+          engine.setJob(job);
+          setActivityOpen(false);
+        }}
+      />
+    )}
     {machinesOpen && <MachinePicker snap={snap} onClose={() => setMachinesOpen(false)} />}
     </>
   );
 }
 
+function ActivitySheet({
+  job,
+  onClose,
+  onPick,
+}: {
+  job: Job;
+  onClose: () => void;
+  onPick: (job: Job) => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-30 overflow-auto bg-bg safe-b">
+      <div className="mx-auto w-full max-w-lg">
+        <header className="sticky top-0 z-10 flex items-center gap-3 bg-bg px-4 py-3">
+          <button
+            type="button"
+            aria-label="Close activity list"
+            onClick={onClose}
+            className="flex h-12 w-12 items-center justify-center rounded-xl border border-line bg-surface"
+          >
+            <ChevronLeft className="size-5" />
+          </button>
+          <div>
+            <h1 className="text-xl font-semibold">Activity</h1>
+            <p className="text-sm text-muted">Pick this before the implement.</p>
+          </div>
+        </header>
+        <div className="grid grid-cols-2 gap-2 px-4 pb-8">
+          {JOBS.map((row) => (
+            <button
+              key={row.id}
+              type="button"
+              onClick={() => onPick(row.id)}
+              className={
+                "min-h-16 rounded-xl border text-lg font-semibold " +
+                (job === row.id
+                  ? "border-transparent bg-green text-green-ink"
+                  : "border-line bg-surface text-fg")
+              }
+            >
+              {row.label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Work({
   snap,
+  onBack,
   onEnd,
   onSwitch,
   onRig,
 }: {
   snap: Snap;
+  onBack: () => void;
   onEnd: () => void;
   onSwitch: () => void;
   onRig: () => void;
 }) {
+  if (snap.trackMode === "progress" && snap.source !== "practice") {
+    return <ProgressWork snap={snap} onBack={onBack} onEnd={onEnd} onSwitch={onSwitch} onRig={onRig} />;
+  }
   const coach =
     snap.message ??
     (snap.ab === "none"
@@ -672,7 +924,15 @@ function Work({
     <section className="work-screen">
       <div className="lightbar border-b border-line bg-bg px-3 pt-3 pb-2">
         <div className="flex items-end justify-between gap-3">
-          <p className={"text-sm font-semibold tracking-wide " + tone}>{steerWord}</p>
+          <button
+            type="button"
+            aria-label="Back"
+            onClick={onBack}
+            className="mb-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-line bg-surface"
+          >
+            <ChevronLeft className="size-5" />
+          </button>
+          <p className={"min-w-0 flex-1 text-sm font-semibold tracking-wide " + tone}>{steerWord}</p>
           <p className={"num text-5xl " + tone}>{snap.crossM == null ? "—" : lenText(snap.crossM, snap.units)}</p>
         </div>
         <div className="mt-2 flex gap-1">
@@ -699,9 +959,9 @@ function Work({
       <div className="map-stage relative min-h-0">
         <GuidanceMap />
         <div className="pointer-events-none absolute top-2 right-16 left-2 grid grid-cols-3 gap-1">
-          <Stat k="Speed" v={snap.speed.toFixed(1)} u={snap.speedUnit} />
+          <Stat k={snap.speedFrom === "points" ? "From points" : "Speed"} v={snap.speed.toFixed(1)} u={snap.speedUnit} />
           <Stat
-            k="Mowed"
+            k={jobMeta(snap.job).done}
             v={areaText(snap.cuttingM2, snap.units)}
             u={
               snap.fieldM2 != null
@@ -721,11 +981,7 @@ function Work({
                   ? "Time left starts when you move"
                   : (snap.hereName ? snap.hereName + " " + leftLabel(snap.hereLeftSec) + " · " : "") +
                     "Job " +
-                    leftLabel(snap.jobLeftSec) +
-                    " · " +
-                    speedText(snap.paceMps, snap.units) +
-                    " " +
-                    (snap.units === "us" ? "mph" : "km/h")}
+                    leftLabel(snap.jobLeftSec) + " · " + pacePhrase(snap)}
               </p>
             </div>
           )}
@@ -797,6 +1053,88 @@ function Work({
   );
 }
 
+function ProgressWork({
+  snap,
+  onBack,
+  onEnd,
+  onSwitch,
+  onRig,
+}: {
+  snap: Snap;
+  onBack: () => void;
+  onEnd: () => void;
+  onSwitch: () => void;
+  onRig: () => void;
+}) {
+  const unit = areaUnit(snap.units);
+  const leftM2 = snap.fieldM2 == null ? null : Math.max(0, snap.fieldM2 - snap.cuttingM2);
+  const pace = speedText(snap.paceMps, snap.units) + " " + (snap.units === "us" ? "mph" : "km/h");
+  const gps =
+    snap.gpsStatus === "fix" ? "GPS" : snap.gpsStatus === "denied" ? "GPS blocked" : snap.gpsStatus === "searching" ? "GPS searching" : "GPS";
+  return (
+    <section className="work-screen">
+      <div className="lightbar border-b border-line bg-bg px-3 pt-3 pb-2">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            aria-label="Back"
+            onClick={onBack}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-line bg-surface"
+          >
+            <ChevronLeft className="size-5" />
+          </button>
+          <p className="min-w-0 flex-1 truncate text-base font-semibold">{snap.fieldName ?? "Field"}</p>
+          <p className="num shrink-0 text-2xl">{clock(snap.elapsedSec)}</p>
+          <button type="button" aria-label="Rig settings" onClick={onRig} className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-line bg-surface">
+            <Settings className="size-5" />
+          </button>
+        </div>
+        <div className="mt-2 grid grid-cols-4 gap-1">
+          <Readout k="Covered" v={areaText(snap.cuttingM2, snap.units)} u={unit} />
+          <Readout k="Left" v={leftM2 == null ? "—" : areaText(leftM2, snap.units)} u={leftM2 == null ? "outline field" : unit} />
+          <Readout k="Farming" v={clock(snap.elapsedSec)} u={snap.recording ? "this run" : "paused"} />
+          <Readout
+            k="Time left"
+            v={leftM2 == null ? "—" : leftLabel(snap.fieldLeftSec)}
+            u={leftM2 == null ? "need a field" : snap.fieldLeftSec == null ? "drive to estimate" : pace}
+          />
+        </div>
+      </div>
+      <div className="status-line flex items-center gap-2 border-b border-line px-3 py-1 text-xs text-muted">
+        <p className="min-w-0 flex-1 truncate">
+          {gps}
+          {snap.hasFix ? " · " + snap.speed.toFixed(1) + " " + snap.speedUnit + (snap.speedFrom === "points" ? " from points" : "") : ""}
+          {snap.fieldM2 != null ? " · " + areaText(snap.fieldM2, snap.units) + " " + unit + " field" : ""}
+          {snap.jobCount > 1 ? " · job " + areaText(snap.jobLeftM2, snap.units) + " " + unit + " left" : ""}
+        </p>
+        <p className="shrink-0">{!snap.recording ? "Paused" : snap.painting ? "Painting" : "Ready"}</p>
+      </div>
+      <div className="map-stage relative min-h-0">
+        <GuidanceMap />
+        {snap.message && (
+          <p className="pointer-events-none absolute bottom-3 left-3 right-16 rounded-xl border border-line bg-surface px-3 py-2 text-sm">
+            {snap.message}
+          </p>
+        )}
+      </div>
+      <div className="controls grid gap-2 border-t border-line bg-bg p-2 safe-b">
+        <WakeNotice wake={snap.wake} />
+        <div className="grid grid-cols-2 gap-2">
+          <Action onClick={() => engine.toggleRecording()}>{snap.recording ? "Pause" : "Paint"}</Action>
+          <Action onClick={onSwitch}>Switch field</Action>
+        </div>
+        <button
+          type="button"
+          onClick={onEnd}
+          className="flex h-14 items-center justify-center rounded-xl border border-line bg-surface-2 text-base font-semibold text-steer"
+        >
+          End
+        </button>
+      </div>
+    </section>
+  );
+}
+
 function lampStates(crossM: number | null, steer: Snap["steer"]): Array<"off" | "good" | "warn" | "hot"> {
   const center = 8;
   const lamps: Array<"off" | "good" | "warn" | "hot"> = Array.from({ length: 17 }, () => "off");
@@ -834,7 +1172,7 @@ function OverlapPicker({ snap }: { snap: Snap }) {
         </p>
       </div>
       <p className="mt-1 text-sm text-muted">
-        Taken off the {formatWidth(widthShown)} {unit} {jobNoun(snap.job)} so the next pass covers the last cut.
+        Taken off the {formatWidth(widthShown)} {unit} {jobNoun(snap.job)} so the next pass overlaps the last one.
       </p>
       <div className="mt-2 flex items-center gap-2">
         <Action onClick={() => engine.setOverlapFt(snap.overlapFt - 0.5)}>−</Action>
@@ -868,6 +1206,16 @@ function OverlapPicker({ snap }: { snap: Snap }) {
   );
 }
 
+function Readout({ k, v, u }: { k: string; v: string; u: string }) {
+  return (
+    <div className="min-w-0 rounded-lg border border-line bg-surface px-1.5 py-1">
+      <p className="truncate text-[0.65rem] text-muted">{k}</p>
+      <p className="num truncate text-xl">{v}</p>
+      <p className="truncate text-[0.65rem] text-muted">{u}</p>
+    </div>
+  );
+}
+
 function Stat({ k, v, u }: { k: string; v: string; u: string }) {
   return (
     <div className="rounded-lg bg-bg/85 px-2 py-1">
@@ -889,6 +1237,7 @@ function FieldSwitch({
   onPick: (id: string) => void;
   onOutline: () => void;
 }) {
+  const numbers = fieldNumbers(snap.fields);
   const real = snap.fields.filter((f) => !f.sim);
   const ordered = [
     ...real.filter((f) => f.id === snap.fieldId),
@@ -920,6 +1269,7 @@ function FieldSwitch({
                 key={f.id}
                 id={f.id}
                 name={f.name}
+                number={numbers.get(f.id)}
                 detail={
                   areaText(f.acresM2, snap.units) +
                   " " +
@@ -928,6 +1278,7 @@ function FieldSwitch({
                   (f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : "") +
                   (here ? " · Paused" : f.inJob ? " · In this job" : "")
                 }
+                stats={fieldWorkLine(snap, f.id, false)}
                 action={label}
                 onOpen={() => onPick(f.id)}
               />
@@ -962,14 +1313,22 @@ function Fields({
 }) {
   const [name, setName] = useState("");
   const [editId, setEditId] = useState<string | null>(null);
+  const numbers = fieldNumbers(snap.fields);
+  const ordered = [...snap.fields].sort((a, b) => {
+    if (a.sim !== b.sim) return a.sim ? 1 : -1;
+    return (numbers.get(a.id) ?? 99) - (numbers.get(b.id) ?? 99);
+  });
   return (
     <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto safe-b">
       <SheetHeader title="Fields" onBack={onBack} />
-      {snap.fields.length === 0 ? (
+      <p className="px-4 pb-3 text-sm text-muted">
+        Outline adds one field at a time. The number is the order you added them. Rename a field whenever you want.
+      </p>
+      {ordered.length === 0 ? (
         <p className="px-4 text-sm text-muted">No fields saved yet.</p>
       ) : (
         <ul className="grid gap-2 px-4">
-          {snap.fields.map((f) => (
+          {ordered.map((f) => (
             <li key={f.id} className="rounded-xl border border-line bg-surface p-3">
               {editId === f.id ? (
                 <form
@@ -993,20 +1352,24 @@ function Fields({
               ) : (
                 <>
                   <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <p className="font-semibold">{f.name}</p>
-                      <p className="text-sm text-muted">
-                        {areaText(f.acresM2, snap.units)} {areaUnit(snap.units)} covered
-                        {f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : ""}
-                        {f.hasAb ? " · AB line saved" : ""}
-                        {f.sim ? " · Practice" : ""}
-                      </p>
+                    <div className="flex min-w-0 items-start gap-2">
+                      {!f.sim && numbers.get(f.id) != null && <FieldBadge n={numbers.get(f.id) as number} />}
+                      <div className="min-w-0">
+                        <p className="truncate font-semibold">{f.name}</p>
+                        <p className="text-sm text-muted">
+                          {areaText(f.acresM2, snap.units)} {areaUnit(snap.units)} covered
+                          {f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : ""}
+                          {f.hasAb ? " · AB line saved" : ""}
+                          {f.sim ? " · Practice" : ""}
+                        </p>
+                        {!f.sim && <p className="mt-1 text-sm text-muted">{fieldWorkLine(snap, f.id, false)}</p>}
+                      </div>
                     </div>
-                    <MapPinned className="size-4 text-amber" aria-hidden />
+                    <MapPinned className="mt-1 size-4 shrink-0 text-amber" aria-hidden />
                   </div>
                   <div className="mt-3 grid grid-cols-3 gap-2">
                     <Action tone="green" onClick={() => onOpen(f.id, f.sim)}>
-                      Guide
+                      {f.sim ? "Practice" : "Open"}
                     </Action>
                     <Action
                       onClick={() => {
@@ -1041,6 +1404,7 @@ function SessionLog({ snap, onBack }: { snap: Snap; onBack: () => void }) {
   return (
     <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto safe-b">
       <SheetHeader title="Session log" onBack={onBack} />
+      <p className="px-4 pb-3 text-sm text-muted">A saved outing keeps its red route on the field map.</p>
       {snap.sessions.length === 0 ? (
         <p className="px-4 text-sm text-muted">Finished jobs land here with acres, time, and average speed.</p>
       ) : (
@@ -1055,8 +1419,8 @@ function SessionLog({ snap, onBack }: { snap: Snap; onBack: () => void }) {
                 </p>
               </div>
               <p className="mt-1 text-sm text-muted">
-                {JOBS.find((j) => j.id === s.job)?.label} · {format(s.started, "MMM d · h:mm a")} · {clock(s.seconds)} ·{" "}
-                {speedText(s.avgMps, snap.units)} {snap.units === "us" ? "mph" : "km/h"}
+                {jobMeta(s.job).label} · {format(s.started, "MMM d · h:mm a")} · {clock(s.seconds)} ·{" "}
+                {sessionSpeed(s, snap.units)}
                 {s.overlapM2 > 1 ? " · overlap " + areaText(s.overlapM2, snap.units) : ""}
               </p>
             </li>
@@ -1070,41 +1434,86 @@ function SessionLog({ snap, onBack }: { snap: Snap; onBack: () => void }) {
 function Recap({
   snap,
   recap,
-  onDone,
+  visits,
+  onSave,
+  onDiscard,
   onAgain,
 }: {
   snap: Snap;
   recap: SessionRec;
-  onDone: () => void;
+  visits: SessionRec[];
+  onSave: () => void;
+  onDiscard: () => void;
   onAgain: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const rows = visits.length > 0 ? visits : [recap];
+  const acres = rows.reduce((sum, row) => sum + row.acresM2, 0);
+  const seconds = rows.reduce((sum, row) => sum + row.seconds, 0);
+  const overlap = rows.reduce((sum, row) => sum + row.overlapM2, 0);
+  const distance = rows.reduce((sum, row) => sum + row.distanceM, 0);
+  const phone = blendedSpeed(rows, "gps");
+  const points = blendedSpeed(rows, "track");
+  const dual = rows.some((row) => row.gpsMps != null || row.trackMps != null);
+  const unitWord = snap.units === "us" ? "mph" : "km/h";
+  const shown = paceShownLine(rows);
   const summary =
-    recap.fieldName +
+    rows.map((row) => row.fieldName).join(", ") +
     ": " +
-    areaText(recap.acresM2, snap.units) +
+    areaText(acres, snap.units) +
     " " +
     areaUnit(snap.units) +
-    " " +
-    recap.job +
     " in " +
-    clock(recap.seconds);
+    clock(seconds) +
+    (phone != null ? ". Phone GPS " + speedText(phone, snap.units) + " " + unitWord : "") +
+    (points != null ? ". From points " + speedText(points, snap.units) + " " + unitWord : "");
   return (
-    <main className="mx-auto flex min-h-dvh w-full max-w-lg flex-col px-4 pt-8 safe-b">
-      <p className="text-sm font-semibold text-amber">Job saved</p>
-      <h1 className="mt-2 text-3xl font-semibold">{recap.fieldName}</h1>
-      <p className="num mt-4 text-6xl">
-        {areaText(recap.acresM2, snap.units)}
+    <main className="mx-auto flex min-h-dvh w-full max-w-lg flex-col px-4 pt-6 safe-b">
+      <p className="text-sm font-semibold text-amber">Save this outing?</p>
+      <h1 className="mt-1 text-3xl font-semibold">{rows.length > 1 ? rows.length + " fields" : recap.fieldName}</h1>
+      <div className="mt-3 h-64 overflow-hidden rounded-2xl border border-line">
+        <GuidanceMap lockField />
+      </div>
+      <p className="mt-1 text-xs text-muted">Red line is the route on {snap.fieldName ?? "this field"}.</p>
+      <p className="num mt-3 text-5xl">
+        {areaText(acres, snap.units)}
         <span className="ml-2 text-2xl text-muted">{areaUnit(snap.units)}</span>
       </p>
-      <p className="mt-1 text-sm text-muted">New coverage this outing. The field total stays on the map.</p>
-      <dl className="mt-5 grid grid-cols-2 gap-2">
-        <Tile k="Time" v={clock(recap.seconds)} />
-        <Tile k="Average" v={speedText(recap.avgMps, snap.units) + (snap.units === "us" ? " mph" : " km/h")} />
-        <Tile k="Overlap" v={areaText(recap.overlapM2, snap.units) + " " + areaUnit(snap.units)} />
-        <Tile k="Distance" v={lenText(recap.distanceM, snap.units)} />
+      <p className="mt-1 text-sm text-muted">New coverage this outing. Save keeps it on the field. Don’t save puts the map back.</p>
+      <dl className="mt-4 grid grid-cols-2 gap-2">
+        <Tile k="Time" v={clock(seconds)} />
+        <Tile k="Distance" v={lenText(distance, snap.units)} />
+        {dual ? (
+          <>
+            <Tile k="Phone GPS" v={speedTile(phone, snap.units)} />
+            <Tile k="From points" v={speedTile(points, snap.units)} />
+          </>
+        ) : (
+          <Tile k="Average" v={speedTile(recap.avgMps, snap.units)} />
+        )}
+        <Tile k="Overlap" v={areaText(overlap, snap.units) + " " + areaUnit(snap.units)} />
       </dl>
+      {shown && <p className="mt-2 text-sm text-muted">{shown}</p>}
+      {rows.length > 1 && (
+        <ul className="mt-3 grid gap-1 text-sm text-muted">
+          {rows.map((row) => (
+            <li key={row.id}>
+              {row.fieldName}: {areaText(row.acresM2, snap.units)} {areaUnit(snap.units)} · {clock(row.seconds)}
+              {row.gpsMps != null || row.trackMps != null ? " · " + sessionSpeed(row, snap.units) : ""}
+            </li>
+          ))}
+        </ul>
+      )}
       <div className="mt-auto grid gap-2 pt-6">
+        <button type="button" onClick={onSave} className="h-14 rounded-xl bg-green text-base font-semibold text-green-ink">
+          Save outing
+        </button>
+        <button type="button" onClick={onAgain} className="h-12 rounded-xl border border-line bg-surface-2 text-sm font-semibold">
+          Save and keep going
+        </button>
+        <button type="button" onClick={onDiscard} className="h-12 rounded-xl border border-line bg-surface-2 text-sm font-semibold text-steer">
+          Don’t save
+        </button>
         <Action
           onClick={() => {
             void navigator.clipboard?.writeText(summary).then(() => setCopied(true));
@@ -1112,12 +1521,6 @@ function Recap({
         >
           {copied ? "Copied" : "Copy summary"}
         </Action>
-        <button type="button" onClick={onAgain} className="h-12 rounded-xl border border-line bg-surface-2 text-sm font-semibold">
-          Keep going
-        </button>
-        <button type="button" onClick={onDone} className="h-14 rounded-xl bg-green text-base font-semibold text-green-ink">
-          Done
-        </button>
       </div>
     </main>
   );
