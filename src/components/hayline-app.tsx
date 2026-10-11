@@ -10,6 +10,7 @@ import {
   Settings,
 } from "lucide-react";
 import { GuidanceMap } from "@/components/guidance-map";
+import { FarmBar } from "@/components/farm-bar";
 import { FieldPlan } from "@/components/field-plan";
 import { MachinePicker } from "@/components/machine-picker";
 import { engine, type Job, type SessionRec, type Snap } from "@/lib/engine";
@@ -597,6 +598,8 @@ function Home({
         </button>
       </header>
 
+      <FarmBar snap={snap} />
+
       <section className="mt-5 rounded-2xl border border-line bg-surface px-4 py-4">
         <p className="text-sm text-muted">{activity.season}</p>
         <p className="num mt-1 text-6xl">
@@ -766,7 +769,9 @@ function Home({
 
       <section className="mt-6">
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold">Fields</h2>
+          <h2 className="text-sm font-semibold">
+            {snap.activeFarmName ? "Fields · " + snap.activeFarmName : "Fields"}
+          </h2>
           <button type="button" onClick={onFields} className="text-sm font-semibold text-amber">
             All fields
           </button>
@@ -1323,7 +1328,9 @@ function Fields({
       <SheetHeader title="Fields" onBack={onBack} />
       <p className="px-4 pb-3 text-sm text-muted">
         Outline adds one field at a time. The number is the order you added them. Rename a field whenever you want.
+        {snap.activeFarmName ? " Showing " + snap.activeFarmName + "." : ""}
       </p>
+      <FarmBar snap={snap} className="px-4 pb-3" />
       {ordered.length === 0 ? (
         <p className="px-4 text-sm text-muted">No fields saved yet.</p>
       ) : (

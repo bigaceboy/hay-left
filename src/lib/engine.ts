@@ -27,6 +27,7 @@ import {
   type Units,
   type XY,
 } from "@/lib/geo";
+import { FIELD_COLORS, fieldColor, isFieldColor, settleFarms, type FarmRec } from "@/lib/farms";
 import { classifyGpsJump, coarseGpsSample, staleGpsSample } from "@/lib/gps-jump";
 import {
   emptyPace,
@@ -51,6 +52,9 @@ export type FieldRec = {
   id: string;
   name: string;
   sim: boolean;
+  /** Null on the practice field, which is not part of a farm. */
+  farmId: string | null;
+  color: string;
   created: number;
   updated: number;
   origin: LngLat | null;
@@ -136,6 +140,8 @@ export type Snap = {
     id: string;
     name: string;
     sim: boolean;
+    farmId: string | null;
+    color: string;
     acresM2: number;
     boundaryM2: number | null;
     created: number;
@@ -154,6 +160,12 @@ export type Snap = {
   hereLeftSec: number | null;
   paceMps: number;
   rings: PlanRing[];
+  farms: { id: string; name: string }[];
+  activeFarmId: string | null;
+  activeFarmName: string | null;
+  /** Last map center for the farm on screen. Null until the farmer pans, searches, or a field is migrated. */
+  farmCenter: LngLat | null;
+  farmZoom: number;
 };
 
 export type PlanRing = {
@@ -166,6 +178,7 @@ export type PlanRing = {
   boundaryM2: number | null;
   coveredM2: number;
   leftSec: number | null;
+  color: string;
 };
 
 const STORAGE_KEY = "hayline.v1";
@@ -187,8 +200,10 @@ type Persisted = {
   countHeadlands: boolean;
   equipmentId?: string | null;
   activeFieldId: string | null;
+  activeFarmId?: string | null;
   jobIds?: string[];
   paceMps?: number;
+  farms?: FarmRec[];
   fields: FieldRec[];
   sessions: SessionRec[];
 };
@@ -206,6 +221,8 @@ type Live = {
   equipmentId: string | null;
   fields: FieldRec[];
   sessions: SessionRec[];
+  farms: FarmRec[];
+  activeFarmId: string | null;
   activeFieldId: string | null;
   jobIds: string[];
   paceMps: number;
@@ -273,6 +290,8 @@ function blankLive(): Live {
     equipmentId: null,
     fields: [],
     sessions: [],
+    farms: [],
+    activeFarmId: null,
     activeFieldId: null,
     jobIds: [],
     paceMps: 0,
@@ -404,13 +423,17 @@ function activeField(): FieldRec | null {
   return state.fields.find((f) => f.id === state.activeFieldId) ?? null;
 }
 
+function onThisFarm(f: FieldRec): boolean {
+  return !f.sim && state.activeFarmId != null && f.farmId === state.activeFarmId;
+}
+
 function preferredRealField(): FieldRec | undefined {
   const job = state.jobIds
-    .map((id) => state.fields.find((f) => f.id === id && !f.sim))
+    .map((id) => state.fields.find((f) => f.id === id && onThisFarm(f)))
     .filter((f): f is FieldRec => Boolean(f))
     .sort((a, b) => b.updated - a.updated);
   if (job[0]) return job[0];
-  return [...state.fields].filter((f) => !f.sim).sort((a, b) => b.updated - a.updated)[0];
+  return [...state.fields].filter(onThisFarm).sort((a, b) => b.updated - a.updated)[0];
 }
 
 function fieldBoundary(f: FieldRec): { ring: XY[]; closed: boolean } {
@@ -447,7 +470,7 @@ function jobOutlines(): XY[][] {
   const rings: XY[][] = [];
   for (const id of state.jobIds) {
     const f = state.fields.find((x) => x.id === id);
-    if (!f?.origin || f.id === host.id || f.sim || !f.boundaryClosed || f.boundary.length < 3) continue;
+    if (!f?.origin || f.id === host.id || !onThisFarm(f) || !f.boundaryClosed || f.boundary.length < 3) continue;
     rings.push(
       f.boundary.map((p) => {
         const ll = fromLocal(f.origin as LngLat, p.x, p.y);
@@ -461,7 +484,7 @@ function jobOutlines(): XY[][] {
 function fieldContaining(ll: LngLat): FieldRec | null {
   for (const id of state.jobIds) {
     const f = state.fields.find((x) => x.id === id);
-    if (!f?.origin || f.sim) continue;
+    if (!f?.origin || !onThisFarm(f)) continue;
     const { ring, closed } = fieldBoundary(f);
     if (!closed || ring.length < 3) continue;
     const p = toLocal(f.origin, ll.lng, ll.lat);
@@ -566,7 +589,7 @@ function buildSnap(): Snap {
   let jobTimed = 0;
   let jobCount = 0;
   for (const f of state.fields) {
-    if (f.sim) continue;
+    if (!onThisFarm(f)) continue;
     const boundaryM2 = fieldAreaM2(f);
     const coveredM2 = fieldCoveredM2(f);
     const leftM2 = boundaryM2 == null ? 0 : Math.max(0, boundaryM2 - coveredM2);
@@ -590,8 +613,10 @@ function buildSnap(): Snap {
       boundaryM2,
       coveredM2,
       leftSec,
+      color: isFieldColor(f.color) ? f.color : FIELD_COLORS[0],
     });
   }
+  const farmNow = activeFarm();
   const hereArea = inside ? fieldAreaM2(inside) : null;
   const hereLeft = inside && hereArea != null ? Math.max(0, hereArea - fieldCoveredM2(inside)) : null;
   const activeLeftM2 = boundaryM2 == null ? null : Math.max(0, boundaryM2 - cuttingM2());
@@ -639,11 +664,14 @@ function buildSnap(): Snap {
     headland: state.headland,
     continueName: recent?.name ?? null,
     fields: [...state.fields]
+      .filter((f) => f.sim || onThisFarm(f))
       .sort((a, b) => b.updated - a.updated)
       .map((f) => ({
         id: f.id,
         name: f.name,
         sim: f.sim,
+        farmId: f.farmId,
+        color: f.color || FIELD_COLORS[0],
         acresM2: f.id === state.activeFieldId ? cuttingM2() : f.acresM2,
         boundaryM2: fieldAreaM2(f),
         created: f.created,
@@ -661,7 +689,16 @@ function buildSnap(): Snap {
     hereLeftSec: hereLeft == null ? null : secondsFor(hereLeft, shown.pace),
     paceMps: shown.pace,
     rings,
+    farms: state.farms.map((farm) => ({ id: farm.id, name: farm.name })),
+    activeFarmId: state.activeFarmId,
+    activeFarmName: farmNow?.name ?? null,
+    farmCenter: farmNow?.center ? { lng: farmNow.center.lng, lat: farmNow.center.lat } : null,
+    farmZoom: farmNow?.zoom ?? 16,
   };
+}
+
+function activeFarm(): FarmRec | null {
+  return state.farms.find((farm) => farm.id === state.activeFarmId) ?? null;
 }
 
 function loadField(f: FieldRec): void {
@@ -718,9 +755,8 @@ function syncActive(): void {
   f.updated = Date.now();
 }
 
-function persist(): void {
-  syncActive();
-  const data: Persisted = {
+function toPersisted(): Persisted {
+  return {
     v: 1,
     units: state.units,
     widthM: state.widthM,
@@ -732,11 +768,18 @@ function persist(): void {
     countHeadlands: state.countHeadlands,
     equipmentId: state.equipmentId,
     activeFieldId: state.activeFieldId,
+    activeFarmId: state.activeFarmId,
     jobIds: state.jobIds,
     paceMps: state.paceMps,
+    farms: state.farms,
     fields: state.fields,
     sessions: state.sessions,
   };
+}
+
+function persist(): void {
+  syncActive();
+  const data = toPersisted();
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
   } catch {
@@ -784,6 +827,9 @@ function applyPersisted(data: Persisted): void {
     : [];
   state.paceMps = Number.isFinite(data.paceMps) && (data.paceMps as number) > 0 ? (data.paceMps as number) : 0;
   state.acreScale = acreScale(state.widthM);
+  const settled = settleFarms(state.fields, data.farms, data.activeFarmId, uid);
+  state.farms = settled.farms;
+  state.activeFarmId = settled.activeFarmId;
   const wanted = data.activeFieldId;
   const f = state.fields.find((x) => x.id === wanted) ?? state.fields[0];
   if (f) loadField(f);
@@ -794,13 +840,18 @@ function validEquipmentId(id: unknown): string | null {
 }
 
 function nextFieldName(): string {
-  let n = state.fields.filter((f) => !f.sim).length;
-  for (const f of state.fields) {
-    if (f.sim) continue;
+  const list = state.fields.filter(onThisFarm);
+  let n = list.length;
+  for (const f of list) {
     const match = /^Field (\d+)$/.exec(f.name.trim());
     if (match) n = Math.max(n, Number(match[1]));
   }
   return "Field " + (n + 1);
+}
+
+function nextFieldColor(farmId: string | null): string {
+  const n = state.fields.filter((f) => !f.sim && f.farmId === farmId).length;
+  return fieldColor(n);
 }
 
 function makePractice(): FieldRec {
@@ -814,6 +865,8 @@ function makePractice(): FieldRec {
     id: uid(),
     name: "Practice field",
     sim: true,
+    farmId: null,
+    color: "#7ec8ff",
     created: Date.now(),
     updated: Date.now(),
     origin: PRACTICE_ORIGIN,
@@ -829,10 +882,13 @@ function makePractice(): FieldRec {
 }
 
 function makeRealField(): FieldRec {
+  const farmId = state.activeFarmId;
   return {
     id: uid(),
     name: nextFieldName(),
     sim: false,
+    farmId,
+    color: nextFieldColor(farmId),
     created: Date.now(),
     updated: Date.now(),
     origin: null,
@@ -1525,6 +1581,11 @@ export const engine = {
     } catch {
       /* ignore broken backup */
     }
+    if (state.farms.length === 0) {
+      const settled = settleFarms(state.fields, [], null, uid);
+      state.farms = settled.farms;
+      state.activeFarmId = settled.activeFarmId;
+    }
     const onVis = () => {
       if (!state.running) return;
       if (document.visibilityState === "hidden") {
@@ -1939,6 +2000,103 @@ export const engine = {
     persist();
     emitNow();
   },
+  createFarm(name: string, center: LngLat | null, zoom?: number): string | null {
+    if (state.running && state.source === "gps") return null;
+    const clean = name.trim().slice(0, 40);
+    if (!clean) return null;
+    const now = Date.now();
+    const z = typeof zoom === "number" && Number.isFinite(zoom) ? Math.min(19, Math.max(14, zoom)) : 16;
+    const spot =
+      center && Number.isFinite(center.lng) && Number.isFinite(center.lat) ? { lng: center.lng, lat: center.lat } : null;
+    const farm: FarmRec = { id: uid(), name: clean, center: spot, zoom: z, created: now, updated: now };
+    state.farms.push(farm);
+    state.activeFarmId = farm.id;
+    persist();
+    emitNow();
+    return farm.id;
+  },
+  renameFarm(id: string, name: string): void {
+    const farm = state.farms.find((item) => item.id === id);
+    if (!farm) return;
+    farm.name = name.trim().slice(0, 40) || farm.name;
+    farm.updated = Date.now();
+    persist();
+    emitNow();
+  },
+  /** False while a GPS run is going, so the cab stays on the farm being cut. */
+  switchFarm(id: string): boolean {
+    if (state.running && state.source === "gps") return false;
+    const farm = state.farms.find((item) => item.id === id);
+    if (!farm) return false;
+    if (farm.id === state.activeFarmId) return true;
+    state.activeFarmId = farm.id;
+    persist();
+    emitNow();
+    return true;
+  },
+  deleteFarm(id: string): boolean {
+    if (state.running && state.source === "gps") return false;
+    if (state.farms.length <= 1) return false;
+    if (!state.farms.some((farm) => farm.id === id)) return false;
+    const doomed = new Set(state.fields.filter((f) => !f.sim && f.farmId === id).map((f) => f.id));
+    state.fields = state.fields.filter((f) => !doomed.has(f.id));
+    state.jobIds = state.jobIds.filter((x) => !doomed.has(x));
+    state.farms = state.farms.filter((farm) => farm.id !== id);
+    if (state.activeFarmId === id) state.activeFarmId = state.farms[0]?.id ?? null;
+    if (state.activeFieldId && doomed.has(state.activeFieldId)) {
+      const next = preferredRealField() ?? state.fields.find((f) => f.sim);
+      if (next) loadField(next);
+      else {
+        state.activeFieldId = null;
+        state.path = [];
+        state.covered = new Set();
+        state.boundary = [];
+        state.boundaryClosed = false;
+        state.pointA = null;
+        state.ab = null;
+        state.hasFix = false;
+      }
+    }
+    persist();
+    emitNow();
+    return true;
+  },
+  setFarmView(center: LngLat, zoom: number): void {
+    const farm = activeFarm();
+    if (!farm || !Number.isFinite(center.lng) || !Number.isFinite(center.lat)) return;
+    farm.center = { lng: center.lng, lat: center.lat };
+    farm.zoom = Math.min(19, Math.max(14, zoom));
+    farm.updated = Date.now();
+    persist();
+    emitNow();
+  },
+  setFieldColor(id: string, color: string): void {
+    if (!isFieldColor(color)) return;
+    const f = state.fields.find((x) => x.id === id && !x.sim);
+    if (!f) return;
+    f.color = color;
+    persist();
+    emitNow();
+  },
+  /**
+   * Replace a saved outline. Points stay in the field's existing local frame.
+   * The live boundary is updated too, or the next save would put the old shape back.
+   */
+  updateFieldRing(id: string, ring: XY[]): boolean {
+    const f = state.fields.find((x) => x.id === id && !x.sim);
+    if (!f?.origin || ring.length < 3) return false;
+    const next = ring.map((p) => ({ x: p.x, y: p.y }));
+    f.boundary = next;
+    f.boundaryClosed = true;
+    f.updated = Date.now();
+    if (f.id === state.activeFieldId) {
+      state.boundary = next.map((p) => ({ x: p.x, y: p.y }));
+      state.boundaryClosed = true;
+    }
+    persist();
+    emitNow();
+    return true;
+  },
   /** Stop GPS and hold the outing until Save or Don't save. */
   finishForReview(): SessionRec | null {
     syncActive();
@@ -2031,6 +2189,9 @@ export const engine = {
     Object.assign(state, fresh);
     state.covered = new Set();
     state.overlapKeys = new Set();
+    const settled = settleFarms(state.fields, [], null, uid);
+    state.farms = settled.farms;
+    state.activeFarmId = settled.activeFarmId;
     pendingVisits = [];
     try {
       localStorage.removeItem(STORAGE_KEY);
@@ -2041,24 +2202,7 @@ export const engine = {
   },
   exportBackup(): string {
     syncActive();
-    const data: Persisted = {
-      v: 1,
-      units: state.units,
-      widthM: state.widthM,
-      overlapPct: state.overlapPct,
-      overlapM: state.overlapM,
-      offsetM: state.offsetM,
-      job: state.job,
-      trackMode: state.trackMode,
-      countHeadlands: state.countHeadlands,
-      equipmentId: state.equipmentId,
-      activeFieldId: state.activeFieldId,
-      jobIds: state.jobIds,
-      paceMps: state.paceMps,
-      fields: state.fields,
-      sessions: state.sessions,
-    };
-    return JSON.stringify(data);
+    return JSON.stringify(toPersisted());
   },
   importBackup(raw: string): boolean {
     try {
