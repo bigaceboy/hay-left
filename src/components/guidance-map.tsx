@@ -188,7 +188,6 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
     let panX = 0;
     let panY = 0;
     let viewRot = 0;
-    let viewLocked = false;
     const fitOnce = () => {
       if (didFit || wrap.clientWidth < 2 || wrap.clientHeight < 2) return;
       fitField();
@@ -252,11 +251,12 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       }
       const ppm = ppmRef.current;
       const anchorY = fieldLock ? h * 0.5 : h * 0.62;
-      const camX = (fieldLock && lockCenter ? lockCenter.x : sc.x) + (fieldLock ? panX : 0);
-      const camY = (fieldLock && lockCenter ? lockCenter.y : sc.y) + (fieldLock ? panY : 0);
+      const baseX = fieldLock && lockCenter ? lockCenter.x : sc.x;
+      const baseY = fieldLock && lockCenter ? lockCenter.y : sc.y;
+      const camX = baseX + panX;
+      const camY = baseY + panY;
       const rot = !fieldLock && headingUp.current ? sc.heading : 0;
       viewRot = rot;
-      viewLocked = Boolean(fieldLock);
       ctx.save();
       ctx.translate(w / 2, anchorY);
       ctx.rotate(rot ? -rot : 0);
@@ -529,7 +529,6 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
     const onButton = (target: EventTarget | null) =>
       target instanceof Element && Boolean(target.closest("button"));
     const shift = (dx: number, dy: number) => {
-      if (!viewLocked) return;
       const next = panForFinger(panX, panY, dx, dy, ppmRef.current, viewRot);
       panX = next.x;
       panY = next.y;
@@ -574,10 +573,20 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       e.preventDefault();
       clampZoom(e.deltaY > 0 ? 0.9 : 1.12);
     };
+    const onTouchStart = (e: TouchEvent) => {
+      if (onButton(e.target)) return;
+      if (e.cancelable) e.preventDefault();
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (onButton(e.target)) return;
+      if (e.cancelable) e.preventDefault();
+    };
     wrap.addEventListener("pointerdown", onDown);
     wrap.addEventListener("pointermove", onMove);
     wrap.addEventListener("pointerup", onUp);
     wrap.addEventListener("pointercancel", onUp);
+    wrap.addEventListener("touchstart", onTouchStart, { passive: false });
+    wrap.addEventListener("touchmove", onTouchMove, { passive: false });
     wrap.addEventListener("wheel", onWheel, { passive: false });
 
     return () => {
@@ -587,14 +596,16 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       wrap.removeEventListener("pointermove", onMove);
       wrap.removeEventListener("pointerup", onUp);
       wrap.removeEventListener("pointercancel", onUp);
+      wrap.removeEventListener("touchstart", onTouchStart);
+      wrap.removeEventListener("touchmove", onTouchMove);
       wrap.removeEventListener("wheel", onWheel);
       mapApi = null;
     };
   }, []);
 
   return (
-    <div ref={wrapRef} className="map-pinch relative h-full min-h-0 w-full bg-map">
-      <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
+    <div ref={wrapRef} className="map-pinch relative h-full min-h-0 w-full bg-map touch-none">
+      <canvas ref={canvasRef} className="absolute inset-0 h-full w-full touch-none" />
       <p className="map-credit pointer-events-none absolute bottom-1 left-2">Imagery © Esri</p>
       <div className="absolute top-3 right-2 flex flex-col items-center gap-2">
         <div ref={compassRef} className="pointer-events-none flex h-8 w-11 items-start justify-center text-fg">

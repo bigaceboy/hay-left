@@ -649,10 +649,16 @@ export function FieldPlan({
       rememberRef.current();
     };
 
+    const onTouchGuard = (e: TouchEvent) => {
+      if (e.target instanceof Element && e.target.closest("button, input, select, textarea, form")) return;
+      if (e.cancelable) e.preventDefault();
+    };
     wrap.addEventListener("pointerdown", onDown);
     wrap.addEventListener("pointermove", onMove);
     wrap.addEventListener("pointerup", onUp);
     wrap.addEventListener("pointercancel", onUp);
+    wrap.addEventListener("touchstart", onTouchGuard, { passive: false });
+    wrap.addEventListener("touchmove", onTouchGuard, { passive: false });
     wrap.addEventListener("wheel", onWheel, { passive: false });
     return () => {
       cancelAnimationFrame(raf);
@@ -661,6 +667,8 @@ export function FieldPlan({
       wrap.removeEventListener("pointermove", onMove);
       wrap.removeEventListener("pointerup", onUp);
       wrap.removeEventListener("pointercancel", onUp);
+      wrap.removeEventListener("touchstart", onTouchGuard);
+      wrap.removeEventListener("touchmove", onTouchGuard);
       wrap.removeEventListener("wheel", onWheel);
     };
   }, []);
@@ -836,7 +844,7 @@ export function FieldPlan({
         </div>
         <FarmBar snap={snap} className="mt-3" compact />
       </header>
-      <div ref={wrapRef} className="map-pinch relative min-h-0 flex-1 bg-map">
+      <div ref={wrapRef} className="map-pinch relative min-h-0 flex-1 touch-none bg-map">
         <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
         <form
           className="absolute top-3 right-16 left-2 flex gap-2"
