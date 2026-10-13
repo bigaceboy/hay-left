@@ -364,6 +364,8 @@ let watchId = 0;
 let msgTimer = 0;
 let wakeLock: WakeLockSentinel | null = null;
 let droppingWake = false;
+/** True while a YouTube video or podcast is actually playing, so the silent clip stays paused. */
+let yieldWake = false;
 let wakePending = false;
 let lastWakeTry = 0;
 let lastMediaKick = 0;
@@ -1142,7 +1144,7 @@ function mediaPlaying(): boolean {
 }
 
 function kickWakeMedia(): void {
-  if (droppingWake || !state.running) return;
+  if (droppingWake || yieldWake || !state.running) return;
   const now = Date.now();
   if (now - lastMediaKick < 1000) return;
   lastMediaKick = now;
@@ -1186,6 +1188,7 @@ function ensureWakeMedia(): void {
 
 /** play() has to run in the same tap as Start, before any await, or iOS will block it. */
 function startWakeMedia(): void {
+  if (yieldWake) return;
   ensureWakeMedia();
   void wakeVideo?.play().catch(() => undefined);
   void wakeAudio?.play().catch(() => undefined);
@@ -1625,6 +1628,19 @@ export const engine = {
   /** Ask again for the screen lock and the silent keep-awake media. Call from a tap. */
   keepAwake(): void {
     holdWake();
+  },
+  /**
+   * A playing YouTube video or podcast holds the audio session, so the silent clip pauses.
+   * GPS watching is unchanged. Pausing the show starts the silent clip again while a run is going.
+   */
+  yieldWakeToCab(playing: boolean): void {
+    yieldWake = playing;
+    if (playing) {
+      stopWakeMedia();
+      return;
+    }
+    if (!state.running || droppingWake) return;
+    startWakeMedia();
   },
   setUnits(units: Units): void {
     state.units = units;

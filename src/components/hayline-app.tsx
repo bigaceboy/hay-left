@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { GuidanceMap } from "@/components/guidance-map";
 import { FarmBar } from "@/components/farm-bar";
+import { CabMediaLayer, CabMediaProvider, ListenButton } from "@/components/cab-media";
 import { FieldPlan } from "@/components/field-plan";
 import { MachinePicker } from "@/components/machine-picker";
 import { engine, type Job, type SessionRec, type Snap } from "@/lib/engine";
@@ -203,6 +204,7 @@ export function HaylineApp() {
   const openWork = () => setView("work");
 
   return (
+    <CabMediaProvider>
     <>
       {view === "home" && (
         <Home
@@ -346,6 +348,7 @@ export function HaylineApp() {
           }
         />
       )}
+      <CabMediaLayer />
       {confirm && (
         <div className="fixed inset-0 z-30 flex items-end justify-center bg-bg/80 p-4 sm:items-center">
           <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-4">
@@ -367,6 +370,7 @@ export function HaylineApp() {
         </div>
       )}
     </>
+    </CabMediaProvider>
   );
 }
 
@@ -620,6 +624,7 @@ function Home({
           </span>
           <ChevronRight className="size-5 shrink-0" />
         </button>
+        <ListenButton />
       </section>
 
       <section className="mt-4">
@@ -999,6 +1004,7 @@ function Work({
       </div>
       <div className="controls grid gap-2 border-t border-line bg-bg p-2 safe-b">
         <WakeNotice wake={snap.wake} />
+        <ListenButton compact />
         <div className="grid grid-cols-4 gap-2">
           <Action tone={snap.ab === "none" ? "amber" : "ghost"} onClick={() => engine.setA()}>
             Set A
@@ -1124,6 +1130,7 @@ function ProgressWork({
       </div>
       <div className="controls grid gap-2 border-t border-line bg-bg p-2 safe-b">
         <WakeNotice wake={snap.wake} />
+        <ListenButton compact />
         <div className="grid grid-cols-2 gap-2">
           <Action onClick={() => engine.toggleRecording()}>{snap.recording ? "Pause" : "Paint"}</Action>
           <Action onClick={onSwitch}>Switch field</Action>
@@ -1642,7 +1649,7 @@ function Rig({
           </Action>
           <p className="flex items-start gap-2 text-sm text-muted">
             <Gauge className="mt-0.5 size-4 shrink-0" />
-            The job screen says Screen awake while the lock holds. If it says Wake lock failed, tap that button. A quiet video also stays playing so the phone is less likely to sleep. Coverage pauses in a headland turn unless you turn that off.
+            The job screen says Screen awake while the lock holds. If it says Wake lock failed, tap that button. A quiet clip also stays playing so the phone is less likely to sleep. Listen can play a YouTube video or a podcast instead, and the quiet clip pauses while that is playing. Coverage pauses in a headland turn unless you turn that off.
           </p>
         </div>
       </div>
