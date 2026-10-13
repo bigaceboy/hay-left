@@ -40,6 +40,15 @@ export function nextTravelHeading(current: number, dx: number, dy: number): numb
   return wrapAngle(current + wrapAngle(course - current) * gain);
 }
 
+/**
+ * Direction of one GPS chord. 0 is north and positive is toward east.
+ * A chord under minM returns null so a jittery parked fix does not spin the tractor.
+ */
+export function travelCourse(dx: number, dy: number, minM = 2.5): number | null {
+  if (!(Math.hypot(dx, dy) >= minM)) return null;
+  return Math.atan2(dx, dy);
+}
+
 /** World-meter camera shift that keeps the ground under a moving finger. */
 export function panForFinger(
   panX: number,

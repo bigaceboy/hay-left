@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { nextTravelHeading, panForFinger, wrapAngle } from "./geo.ts";
+import { nextTravelHeading, panForFinger, travelCourse, wrapAngle } from "./geo.ts";
 import { patchRect } from "./imagery.ts";
 
 describe("travel heading", () => {
@@ -18,6 +18,14 @@ describe("travel heading", () => {
 
   it("holds the last heading when the fix barely moves", () => {
     assert.equal(nextTravelHeading(1.2, 0.4, 0.3), null);
+  });
+});
+
+describe("travel course", () => {
+  it("points east, north, and nowhere on a short chord", () => {
+    assert.ok(Math.abs((travelCourse(10, 0) ?? 99) - Math.PI / 2) < 1e-9);
+    assert.equal(travelCourse(0, 10), 0);
+    assert.equal(travelCourse(1, 1), null);
   });
 });
 

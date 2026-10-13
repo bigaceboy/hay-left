@@ -18,7 +18,7 @@ import {
   polylineLength,
   pointInPolygon,
   stampSwath,
-  nextTravelHeading,
+  travelCourse,
   toLocal,
   unpackCells,
   wrapAngle,
@@ -353,6 +353,8 @@ let coastLast = 0;
 let lastRealFixAt = 0;
 let lastRealX = 0;
 let lastRealY = 0;
+/** Start of the current heading chord. Slow GPS ticks are summed until the tractor has actually moved. */
+let courseAnchor: { x: number; y: number; at: number } | null = null;
 /** A rejected sample. A second one on the same spot is a real move, not a spike. */
 let pendingJump: XY | null = null;
 let lastLngLat: { lng: number; lat: number; accuracy: number; at: number } | null = null;
@@ -1038,16 +1040,19 @@ function onPose(
       if (!state.hasFix) state.heading = heading;
       else state.heading = wrapAngle(state.heading + wrapAngle(heading - state.heading) * 0.45);
     }
-  } else if (!rejoining && !relocated && lastRealFixAt) {
-    const dx = raw.x - lastRealX;
-    const dy = raw.y - lastRealY;
+  } else if (!rejoining && !relocated && lastRealFixAt && courseAnchor) {
+    const dx = raw.x - courseAnchor.x;
+    const dy = raw.y - courseAnchor.y;
     const dist = Math.hypot(dx, dy);
-    const gapSec = Math.max(0.05, sinceReal / 1000);
-    const seg = dist / gapSec;
+    const span = Math.max(0.05, ((t || Date.now()) - courseAnchor.at) / 1000);
+    const seg = dist / span;
     // Phone compass heading points the handset, not the tractor. Follow the track.
-    if (dist >= 2 && seg >= 0.35 && seg < RIDICULOUS_MPS) {
-      const course = nextTravelHeading(state.heading, dx, dy);
-      if (course != null) state.heading = course;
+    if (seg >= 0.25 && seg < RIDICULOUS_MPS) {
+      const course = travelCourse(dx, dy);
+      if (course != null) {
+        state.heading = course;
+        courseAnchor = { x: raw.x, y: raw.y, at: t || Date.now() };
+      }
     }
   }
   let speedMps = reported != null ? reported : state.speedMps;
@@ -1085,7 +1090,9 @@ function onPose(
   state.accuracyM = accuracyM;
   state.hasFix = true;
   if (state.source === "gps") {
-    lastRealFixAt = t || Date.now();
+    const at = t || Date.now();
+    if (!courseAnchor || relocated) courseAnchor = { x: raw.x, y: raw.y, at };
+    lastRealFixAt = at;
     lastRealX = raw.x;
     lastRealY = raw.y;
   }
@@ -1128,6 +1135,7 @@ function stopLoops(): void {
   coastRaf = 0;
   coastLast = 0;
   lastRealFixAt = 0;
+  courseAnchor = null;
   pendingJump = null;
   snapFix = false;
   holdCoast = false;
@@ -1320,6 +1328,7 @@ function commitVisits(current: SessionRec | null): void {
 function acceptNextFix(): void {
   snapFix = true;
   lastRealFixAt = 0;
+  courseAnchor = null;
   pendingJump = null;
   holdCoast = false;
   state.gpsReady = false;

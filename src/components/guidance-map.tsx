@@ -77,7 +77,7 @@ function roundBox(ctx: CanvasRenderingContext2D, x: number, y: number, w: number
   ctx.closePath();
 }
 
-/** Top-down tractor. Nose is +y, which is forward after the map rotation. About 48px long. */
+/** Top-down tractor. Nose is +y. About 39px long. */
 function drawTractor(ctx: CanvasRenderingContext2D) {
   ctx.save();
   ctx.lineJoin = "round";
@@ -259,7 +259,7 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       viewRot = rot;
       ctx.save();
       ctx.translate(w / 2, anchorY);
-      ctx.rotate(rot ? -rot : 0);
+      ctx.rotate(rot);
       ctx.scale(ppm, -ppm);
       ctx.translate(-camX, -camY);
 
@@ -412,7 +412,7 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
         ctx.save();
         ctx.translate(sc.x, sc.y);
         ctx.rotate(sc.heading);
-        ctx.scale(1 / ppm, 1 / ppm);
+        ctx.scale(0.82 / ppm, 0.82 / ppm);
         drawTractor(ctx);
         ctx.restore();
       }
@@ -478,8 +478,8 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       if (!fieldLock) {
         ctx.save();
         ctx.translate(w / 2, anchorY);
-        ctx.rotate(headingUp.current ? 0 : sc.heading);
-        ctx.scale(1, -1);
+        ctx.rotate(headingUp.current ? 0 : -sc.heading);
+        ctx.scale(0.82, -0.82);
         drawTractor(ctx);
         ctx.restore();
       }
