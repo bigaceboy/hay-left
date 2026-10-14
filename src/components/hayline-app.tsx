@@ -236,6 +236,10 @@ export function HaylineApp() {
             setPlanFrom("home");
             setView("plan");
           }}
+          onHere={() => {
+            engine.startHere();
+            openWork();
+          }}
           onHistory={() => setView("history")}
           onRig={() => setRig(true)}
         />
@@ -560,6 +564,7 @@ function Home({
   onFields,
   onPlan,
   onView,
+  onHere,
   onHistory,
   onRig,
 }: {
@@ -571,6 +576,7 @@ function Home({
   onFields: () => void;
   onPlan: () => void;
   onView: () => void;
+  onHere: () => void;
   onHistory: () => void;
   onRig: () => void;
 }) {
@@ -613,7 +619,7 @@ function Home({
         </button>
       </header>
 
-      <FarmBar snap={snap} onView={onView} />
+      <FarmBar snap={snap} onView={onView} onHere={onHere} />
 
       <section className="mt-5 rounded-2xl border border-line bg-surface px-4 py-4">
         <p className="text-sm text-muted">{activity.season}</p>

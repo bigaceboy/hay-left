@@ -27,6 +27,8 @@ export type FarmField = {
   farmId?: string | null;
   color?: string;
   origin?: unknown;
+  /** A quick GPS run that should stay off every named farm. */
+  unassigned?: boolean;
 };
 
 const DEFAULT_FARM = "Rogersville";
@@ -114,7 +116,7 @@ export function settleFarms<F extends FarmField>(
     typeof activeRaw === "string" && farms.some((farm) => farm.id === activeRaw) ? activeRaw : farms[0].id;
   const seen = new Map<string, number>();
   for (const field of fields) {
-    if (field.sim) {
+    if (field.sim || field.unassigned) {
       field.farmId = null;
       continue;
     }

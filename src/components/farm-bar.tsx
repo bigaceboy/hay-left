@@ -9,6 +9,7 @@ export function FarmBar({
   compact = false,
   onPick,
   onView,
+  onHere,
   hereLabel,
   selectedId,
 }: {
@@ -19,6 +20,8 @@ export function FarmBar({
   onPick?: (id: string) => void;
   /** Opens the farm map without leaving the name row. */
   onView?: () => void;
+  /** Starts GPS progress here, without filing the run on a farm. */
+  onHere?: () => void;
   /** Extra first row, used by Outline so the map can follow GPS until a farm is picked. */
   hereLabel?: string;
   /** Selected option when `hereLabel` is set. "" selects that row. */
@@ -73,6 +76,16 @@ export function FarmBar({
             className="h-10 rounded-full bg-amber px-3 text-sm font-semibold text-amber-ink"
           >
             View farm
+          </button>
+        )}
+        {onHere && !renaming && (
+          <button
+            type="button"
+            disabled={gps}
+            onClick={onHere}
+            className="h-10 rounded-full border border-line bg-surface px-3 text-sm font-semibold disabled:opacity-40"
+          >
+            Where I am
           </button>
         )}
         {renaming ? (

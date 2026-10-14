@@ -25,6 +25,19 @@ describe("farm migration", () => {
     assert.equal(fields[2].farmId, null);
   });
 
+  it("keeps a where-I-am field off the named farms", () => {
+    const fields: FarmField[] = [{ sim: false, farmId: null, unassigned: true }];
+    const settled = settleFarms(
+      fields,
+      [{ id: "tn", name: "Home", center: null, zoom: 16, created: 1, updated: 1 }],
+      "tn",
+      () => "x",
+      1,
+    );
+    assert.equal(settled.activeFarmId, "tn");
+    assert.equal(fields[0].farmId, null);
+  });
+
   it("keeps named farms and parks an unlabeled field on the active one", () => {
     const fields: FarmField[] = [{ sim: false, farmId: "missing" }, { sim: false, farmId: "va" }];
     const settled = settleFarms(

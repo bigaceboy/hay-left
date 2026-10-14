@@ -52,8 +52,10 @@ export type FieldRec = {
   id: string;
   name: string;
   sim: boolean;
-  /** Null on the practice field, which is not part of a farm. */
+  /** Null on the practice field and on a Where I am run, which are not part of a farm. */
   farmId: string | null;
+  /** True when this run was started from Where I am and should not join a farm. */
+  unassigned?: boolean;
   color: string;
   created: number;
   updated: number;
@@ -882,6 +884,35 @@ function makePractice(): FieldRec {
     coveredB64: "",
     acresM2: 0,
     pose: { x: HALF_W - 9 * M_PER_FT, y: -HALF_L + 8, heading: 0 },
+  };
+}
+
+function makeHereField(): FieldRec {
+  const named = state.fields.filter((f) => f.unassigned).map((f) => f.name);
+  let name = "Here";
+  if (named.includes(name)) {
+    let n = 2;
+    while (named.includes("Here " + n)) n += 1;
+    name = "Here " + n;
+  }
+  return {
+    id: uid(),
+    name,
+    sim: false,
+    farmId: null,
+    unassigned: true,
+    color: nextFieldColor(null),
+    created: Date.now(),
+    updated: Date.now(),
+    origin: null,
+    boundary: [],
+    boundaryClosed: false,
+    pointA: null,
+    ab: null,
+    path: [],
+    coveredB64: "",
+    acresM2: 0,
+    pose: null,
   };
 }
 
@@ -1732,6 +1763,14 @@ export const engine = {
     startClock();
     say("Practice field. Line up, tap Set A, drive straight, tap Set B.");
     persist();
+  },
+  /** GPS progress at the phone, not filed on a farm. */
+  startHere(): void {
+    if (state.running && state.source === "gps") return;
+    state.trackMode = "progress";
+    const field = makeHereField();
+    state.fields.unshift(field);
+    this.startGps(field.id);
   },
   startGps(fieldId?: string): void {
     if (!state.running && (heldCurrent || heldVisits.length > 0)) this.keepOuting();
