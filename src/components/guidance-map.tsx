@@ -66,61 +66,15 @@ function canopyTile(): HTMLCanvasElement {
 
 const CANOPY_M = 16;
 
-function roundBox(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-  const rr = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+/** Position marker. Same size at every zoom. */
+function drawDot(ctx: CanvasRenderingContext2D) {
   ctx.beginPath();
-  ctx.moveTo(x + rr, y);
-  ctx.arcTo(x + w, y, x + w, y + h, rr);
-  ctx.arcTo(x + w, y + h, x, y + h, rr);
-  ctx.arcTo(x, y + h, x, y, rr);
-  ctx.arcTo(x, y, x + w, y, rr);
-  ctx.closePath();
-}
-
-/** Top-down tractor. Nose is +y. About 39px long. */
-function drawTractor(ctx: CanvasRenderingContext2D) {
-  ctx.save();
-  ctx.lineJoin = "round";
-  ctx.lineWidth = 1.6;
-  ctx.strokeStyle = "rgba(0,0,0,0.72)";
-
-  const tire = (x: number, y: number, w: number, h: number) => {
-    roundBox(ctx, x, y, w, h, Math.min(w, h) * 0.32);
-    ctx.fillStyle = "#171b20";
-    ctx.fill();
-    ctx.stroke();
-    roundBox(ctx, x + w * 0.28, y + h * 0.22, w * 0.44, h * 0.56, 1.2);
-    ctx.fillStyle = "#3a414a";
-    ctx.fill();
-  };
-  tire(-18, -20, 8, 18);
-  tire(10, -20, 8, 18);
-  tire(-14, 8, 5.5, 11);
-  tire(8.5, 8, 5.5, 11);
-
-  roundBox(ctx, -9, -14, 18, 18, 3);
-  ctx.fillStyle = "#0d4c96";
-  ctx.fill();
-  ctx.stroke();
-
-  roundBox(ctx, -7, 2, 14, 14, 3);
-  ctx.fillStyle = "#2f86ea";
-  ctx.fill();
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.moveTo(0, 24);
-  ctx.lineTo(7, 14);
-  ctx.lineTo(-7, 14);
-  ctx.closePath();
+  ctx.arc(0, 0, 9, 0, Math.PI * 2);
   ctx.fillStyle = "#3d9bff";
   ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "#ffffff";
   ctx.stroke();
-
-  roundBox(ctx, -6, -9, 12, 8, 1.6);
-  ctx.fillStyle = "#d7ecff";
-  ctx.fill();
-  ctx.restore();
 }
 
 export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
@@ -411,9 +365,8 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       if (fieldLock && sc.hasFix) {
         ctx.save();
         ctx.translate(sc.x, sc.y);
-        ctx.rotate(sc.heading);
-        ctx.scale(0.82 / ppm, 0.82 / ppm);
-        drawTractor(ctx);
+        ctx.scale(1 / ppm, 1 / ppm);
+        drawDot(ctx);
         ctx.restore();
       }
 
@@ -478,9 +431,7 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       if (!fieldLock) {
         ctx.save();
         ctx.translate(w / 2, anchorY);
-        ctx.rotate(headingUp.current ? 0 : -sc.heading);
-        ctx.scale(0.82, -0.82);
-        drawTractor(ctx);
+        drawDot(ctx);
         ctx.restore();
       }
 
