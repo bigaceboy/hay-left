@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { engine, type Snap } from "@/lib/engine";
 import { geocodePlace, type PlaceHit } from "@/lib/place";
 
@@ -7,10 +7,19 @@ export function FarmBar({
   snap,
   className = "mt-4",
   compact = false,
+  onPick,
+  hereLabel,
+  selectedId,
 }: {
   snap: Snap;
   className?: string;
   compact?: boolean;
+  /** Called after a choice, including the farm that was already showing. Empty id is the here choice. */
+  onPick?: (id: string) => void;
+  /** Extra first row, used by Outline so the map can follow GPS until a farm is picked. */
+  hereLabel?: string;
+  /** Selected option when `hereLabel` is set. "" selects that row. */
+  selectedId?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -19,19 +28,23 @@ export function FarmBar({
   const gps = snap.running && snap.source === "gps";
   const farmId = snap.activeFarmId ?? "";
   const farmName = snap.activeFarmName ?? "Farm";
+  const value = hereLabel ? (selectedId ?? "") : farmId;
 
   return (
     <div className={className}>
       <div className="flex items-center gap-2">
         <select
           aria-label="Farm"
-          value={farmId}
-          disabled={gps || snap.farms.length === 0}
+          value={value}
+          disabled={gps || (snap.farms.length === 0 && !hereLabel)}
           onChange={(e) => {
-            engine.switchFarm(e.target.value);
+            const id = e.target.value;
+            if (id) engine.switchFarm(id);
+            onPick?.(id);
           }}
           className="h-12 min-w-0 flex-1 rounded-xl border border-line bg-surface px-3 text-base disabled:opacity-60"
         >
+          {hereLabel && <option value="">{hereLabel}</option>}
           {snap.farms.map((farm) => (
             <option key={farm.id} value={farm.id}>
               {farm.name}
@@ -61,7 +74,14 @@ export function FarmBar({
           >
             <input
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setDraft(next);
+                if (farmId && next.trim()) engine.renameFarm(farmId, next);
+              }}
+              onBlur={() => {
+                if (farmId && draft.trim()) engine.renameFarm(farmId, draft);
+              }}
               aria-label="Farm name"
               className="h-11 min-w-0 flex-1 rounded-xl border border-line bg-surface px-3 text-base"
             />
@@ -126,8 +146,63 @@ function NewFarmSheet({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState("");
   const [place, setPlace] = useState("");
   const [hit, setHit] = useState<PlaceHit | null>(null);
-  const [status, setStatus] = useState("Optional. Search a town, address, or coordinates.");
+  const [status, setStatus] = useState("The name is saved as you type and shows in the farm list.");
   const [busy, setBusy] = useState(false);
+  const [made, setMade] = useState<string | null>(null);
+  const madeRef = useRef<string | null>(null);
+  const hitRef = useRef<PlaceHit | null>(null);
+  const nameRef = useRef("");
+  hitRef.current = hit;
+  nameRef.current = name;
+
+  const keepFarm = () => {
+    const clean = nameRef.current.trim();
+    if (!clean) return false;
+    const placeHit = hitRef.current;
+    const spot = placeHit ? { lng: placeHit.lng, lat: placeHit.lat } : null;
+    if (!madeRef.current) {
+      const id = engine.createFarm(clean, spot, spot ? 16 : undefined);
+      if (!id) {
+        setStatus("End the GPS run before adding a farm.");
+        return false;
+      }
+      madeRef.current = id;
+      setMade(id);
+      setStatus(clean + " is in the farm list.");
+      return true;
+    }
+    engine.renameFarm(madeRef.current, clean);
+    if (spot) engine.setFarmView(spot, 16);
+    setStatus(clean + " is in the farm list.");
+    return true;
+  };
+  const keepRef = useRef(keepFarm);
+  keepRef.current = keepFarm;
+
+  useEffect(() => {
+    return () => {
+      const clean = nameRef.current.trim();
+      if (!clean) return;
+      const placeHit = hitRef.current;
+      const spot = placeHit ? { lng: placeHit.lng, lat: placeHit.lat } : null;
+      if (!madeRef.current) {
+        const id = engine.createFarm(clean, spot, spot ? 16 : undefined);
+        if (id) madeRef.current = id;
+        return;
+      }
+      engine.renameFarm(madeRef.current, clean);
+      if (spot) engine.setFarmView(spot, 16);
+    };
+  }, []);
+
+  useEffect(() => {
+    const clean = name.trim();
+    if (!clean) return;
+    const timer = window.setTimeout(() => {
+      keepRef.current();
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [name, hit]);
 
   const search = async () => {
     setBusy(true);
@@ -148,11 +223,18 @@ function NewFarmSheet({ onClose }: { onClose: () => void }) {
       <div className="mx-auto w-full max-w-lg px-4 pt-4">
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-xl font-semibold">New farm</h2>
-          <button type="button" onClick={onClose} className="h-12 rounded-xl border border-line bg-surface px-4 text-sm font-semibold">
+          <button
+            type="button"
+            onClick={() => {
+              keepFarm();
+              onClose();
+            }}
+            className="h-12 rounded-xl border border-line bg-surface px-4 text-sm font-semibold"
+          >
             Close
           </button>
         </div>
-        <p className="mt-2 text-sm text-muted">Name the farm, and search a place if you want the map to open there.</p>
+        <p className="mt-2 text-sm text-muted">Name the farm. It is kept on this phone as soon as the name is in the box.</p>
         <label className="mt-4 block text-sm font-semibold text-muted" htmlFor="farm-name">
           Farm name
         </label>
@@ -190,16 +272,12 @@ function NewFarmSheet({ onClose }: { onClose: () => void }) {
           type="button"
           disabled={name.trim().length === 0}
           onClick={() => {
-            const id = engine.createFarm(name, hit ? { lng: hit.lng, lat: hit.lat } : null, hit ? 16 : undefined);
-            if (!id) {
-              setStatus("End the GPS run before adding a farm.");
-              return;
-            }
+            if (!keepFarm()) return;
             onClose();
           }}
           className="mt-4 flex h-14 w-full items-center justify-center rounded-xl bg-green text-base font-semibold text-green-ink disabled:opacity-40"
         >
-          Create farm
+          {made ? "Done" : "Create farm"}
         </button>
       </div>
     </div>

@@ -154,7 +154,7 @@ export function FieldPlan({
   const zoomRef = useRef(snap.farmCenter ? snap.farmZoom : 16);
   const cornersRef = useRef<LngLat[]>([]);
   const ringsRef = useRef<PlanRing[]>(snap.rings);
-  const followRef = useRef(snap.farmCenter == null);
+  const followRef = useRef(true);
   const gotFix = useRef(false);
   const meRef = useRef<LngLat | null>(null);
   const takeFix = useRef<(pos: GeolocationPosition) => void>(() => {});
@@ -164,9 +164,8 @@ export function FieldPlan({
   const seenFarm = useRef(snap.activeFarmId);
   const [corners, setCorners] = useState<LngLat[]>([]);
   const [name, setName] = useState("");
-  const [note, setNote] = useState(
-    snap.farmCenter ? "Saved view. Search a place, or tap Find me." : "Drag the photo. Tap a corner of the field.",
-  );
+  const [note, setNote] = useState("Finding you…");
+  const [pinned, setPinned] = useState("");
   const [savedId, setSavedId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editRing, setEditRing] = useState<LngLat[] | null>(null);
@@ -243,6 +242,7 @@ export function FieldPlan({
     setVertex(null);
     setSavedId(null);
     setArmDelete(false);
+    setPinned(snap.activeFarmId ?? "");
     if (snap.farmCenter) {
       centerRef.current = { lng: snap.farmCenter.lng, lat: snap.farmCenter.lat };
       zoomRef.current = snap.farmZoom;
@@ -253,6 +253,15 @@ export function FieldPlan({
       setNote("Finding you…");
     }
   }, [snap.activeFarmId]);
+
+  useEffect(() => {
+    if (!pinned || pinned !== snap.activeFarmId || !snap.farmCenter || !followRef.current) return;
+    if (meRef.current && movedMeters(snap.farmCenter, meRef.current) < 30) return;
+    centerRef.current = { lng: snap.farmCenter.lng, lat: snap.farmCenter.lat };
+    zoomRef.current = snap.farmZoom;
+    followRef.current = false;
+    setNote("Saved view. Search a place, or tap Find me.");
+  }, [pinned, snap.activeFarmId, snap.farmCenter, snap.farmZoom]);
 
   useEffect(() => {
     if (gotFix.current || !followRef.current) return;
@@ -842,7 +851,41 @@ export function FieldPlan({
             <p className="truncate text-sm text-muted">{note}</p>
           </div>
         </div>
-        <FarmBar snap={snap} className="mt-3" compact />
+        <FarmBar
+          snap={snap}
+          className="mt-3"
+          compact
+          hereLabel="Where I am"
+          selectedId={pinned}
+          onPick={(id) => {
+            setPinned(id);
+            if (!id) {
+              followRef.current = true;
+              const here = meRef.current;
+              if (here) {
+                centerRef.current = { lng: here.lng, lat: here.lat };
+                if (zoomRef.current < 17) zoomRef.current = 17;
+                setNote("Centered on you. Tap the corners.");
+              } else {
+                setNote("Finding you…");
+              }
+              return;
+            }
+            const next = engine.snap();
+            if (next.activeFarmId === id && next.farmCenter) {
+              centerRef.current = { lng: next.farmCenter.lng, lat: next.farmCenter.lat };
+              zoomRef.current = next.farmZoom;
+              followRef.current = false;
+              setNote("Saved view. Search a place, or tap Find me.");
+              return;
+            }
+            followRef.current = true;
+            setNote("Finding you…");
+          }}
+        />
+        {pinned === "" && snap.activeFarmName && (
+          <p className="mt-2 text-sm text-muted">{"Outlines save on " + snap.activeFarmName + "."}</p>
+        )}
       </header>
       <div ref={wrapRef} className="map-pinch relative min-h-0 flex-1 touch-none bg-map">
         <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />

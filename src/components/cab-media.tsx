@@ -310,6 +310,9 @@ export function CabMediaLayer() {
                 <input
                   id="cab-youtube"
                   value={media.youtube}
+                  onFocus={() => {
+                    if (media.youtube) media.setYoutube("");
+                  }}
                   onChange={(event) => media.setYoutube(event.target.value)}
                   placeholder="https://youtu.be/…"
                   aria-label="YouTube link"
@@ -339,6 +342,9 @@ export function CabMediaLayer() {
                 <input
                   id="cab-podcast"
                   value={media.podcast}
+                  onFocus={() => {
+                    if (media.podcast) media.setPodcast("");
+                  }}
                   onChange={(event) => media.setPodcast(event.target.value)}
                   placeholder="https://…/episode.mp3"
                   aria-label="Podcast audio link"
