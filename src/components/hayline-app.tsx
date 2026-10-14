@@ -171,6 +171,7 @@ export function HaylineApp() {
   const snap = useSnap();
   const [view, setView] = useState<View>("home");
   const [planFrom, setPlanFrom] = useState<"home" | "pick">("home");
+  const [planTitle, setPlanTitle] = useState("Outline fields");
   const [rig, setRig] = useState(false);
   const [recap, setRecap] = useState<SessionRec | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; body: string; go: () => void } | null>(null);
@@ -226,6 +227,12 @@ export function HaylineApp() {
           }}
           onFields={() => setView("fields")}
           onPlan={() => {
+            setPlanTitle("Outline fields");
+            setPlanFrom("home");
+            setView("plan");
+          }}
+          onView={() => {
+            setPlanTitle(snap.activeFarmName || "Farm");
             setPlanFrom("home");
             setView("plan");
           }}
@@ -266,6 +273,7 @@ export function HaylineApp() {
             openWork();
           }}
           onOutline={() => {
+            setPlanTitle("Outline fields");
             setPlanFrom("pick");
             setView("plan");
           }}
@@ -293,6 +301,7 @@ export function HaylineApp() {
       {view === "plan" && (
         <FieldPlan
           snap={snap}
+          title={planTitle}
           onBack={() => setView(planFrom === "pick" ? "pick" : "home")}
           onCut={
             planFrom === "pick"
@@ -550,6 +559,7 @@ function Home({
   onOpenField,
   onFields,
   onPlan,
+  onView,
   onHistory,
   onRig,
 }: {
@@ -560,6 +570,7 @@ function Home({
   onOpenField: (id: string, sim: boolean) => void;
   onFields: () => void;
   onPlan: () => void;
+  onView: () => void;
   onHistory: () => void;
   onRig: () => void;
 }) {
@@ -602,7 +613,7 @@ function Home({
         </button>
       </header>
 
-      <FarmBar snap={snap} />
+      <FarmBar snap={snap} onView={onView} />
 
       <section className="mt-5 rounded-2xl border border-line bg-surface px-4 py-4">
         <p className="text-sm text-muted">{activity.season}</p>

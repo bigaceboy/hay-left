@@ -133,6 +133,52 @@ function edgeHit(pts: { x: number; y: number }[], x: number, y: number, radius: 
   return best;
 }
 
+function farmPoints(rings: PlanRing[]): LngLat[] {
+  const points: LngLat[] = [];
+  for (const ring of rings) {
+    for (const point of ringLngLat(ring)) points.push(point);
+  }
+  return points;
+}
+
+/** Saved farm photo, or a frame around the named fields. Null when the farm has neither. */
+function frameFarm(
+  rings: PlanRing[],
+  saved: LngLat | null,
+  savedZoom: number,
+): { center: LngLat; zoom: number; fromFields: boolean } | null {
+  const points = farmPoints(rings);
+  if (points.length > 0) {
+    let lng = 0;
+    let lat = 0;
+    for (const point of points) {
+      lng += point.lng;
+      lat += point.lat;
+    }
+    const center = { lng: lng / points.length, lat: lat / points.length };
+    const mPerLng = M_PER_DEG * Math.cos((center.lat * Math.PI) / 180);
+    let maxM = 30;
+    for (const point of points) {
+      maxM = Math.max(maxM, Math.abs(point.lng - center.lng) * mPerLng, Math.abs(point.lat - center.lat) * M_PER_DEG);
+    }
+    const targetMpp = (maxM * 1.45) / 150;
+    const raw = Math.log2((156543.03392 * Math.cos((center.lat * Math.PI) / 180)) / Math.max(targetMpp, 0.4));
+    return { center, zoom: Math.max(14, Math.min(18, Math.round(raw))), fromFields: true };
+  }
+  if (saved && Number.isFinite(saved.lng) && Number.isFinite(saved.lat)) {
+    const zoom = Number.isFinite(savedZoom) ? Math.max(14, Math.min(19, savedZoom)) : 16;
+    return { center: { lng: saved.lng, lat: saved.lat }, zoom, fromFields: false };
+  }
+  return null;
+}
+
+function farmNote(frame: { fromFields: boolean } | null): string {
+  if (!frame) return "Finding you…";
+  return frame.fromFields
+    ? "Farm fields. Drag to look around, or tap Find me."
+    : "Saved view. Search a place, or tap Find me.";
+}
+
 function slug(name: string): string {
   const s = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   return s || "farm";
@@ -142,19 +188,22 @@ export function FieldPlan({
   snap,
   onBack,
   onCut,
+  title = "Outline fields",
 }: {
   snap: Snap;
   onBack: () => void;
   onCut?: (id: string) => void;
+  title?: string;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const opening = snap.farmCenter ?? snap.rings.find((r) => r.origin)?.origin ?? PRACTICE;
+  const openingFrame = frameFarm(snap.rings, snap.farmCenter, snap.farmZoom);
+  const opening = openingFrame?.center ?? snap.farmCenter ?? snap.rings.find((r) => r.origin)?.origin ?? PRACTICE;
   const centerRef = useRef<LngLat>({ lng: opening.lng, lat: opening.lat });
-  const zoomRef = useRef(snap.farmCenter ? snap.farmZoom : 16);
+  const zoomRef = useRef(openingFrame?.zoom ?? (snap.farmCenter ? snap.farmZoom : 16));
   const cornersRef = useRef<LngLat[]>([]);
   const ringsRef = useRef<PlanRing[]>(snap.rings);
-  const followRef = useRef(true);
+  const followRef = useRef(openingFrame == null);
   const gotFix = useRef(false);
   const meRef = useRef<LngLat | null>(null);
   const takeFix = useRef<(pos: GeolocationPosition) => void>(() => {});
@@ -164,8 +213,8 @@ export function FieldPlan({
   const seenFarm = useRef(snap.activeFarmId);
   const [corners, setCorners] = useState<LngLat[]>([]);
   const [name, setName] = useState("");
-  const [note, setNote] = useState("Finding you…");
-  const [pinned, setPinned] = useState("");
+  const [note, setNote] = useState(farmNote(openingFrame));
+  const [pinned, setPinned] = useState(openingFrame && snap.activeFarmId ? snap.activeFarmId : "");
   const [savedId, setSavedId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editRing, setEditRing] = useState<LngLat[] | null>(null);
@@ -243,13 +292,15 @@ export function FieldPlan({
     setSavedId(null);
     setArmDelete(false);
     setPinned(snap.activeFarmId ?? "");
-    if (snap.farmCenter) {
-      centerRef.current = { lng: snap.farmCenter.lng, lat: snap.farmCenter.lat };
-      zoomRef.current = snap.farmZoom;
+    const frame = frameFarm(snap.rings, snap.farmCenter, snap.farmZoom);
+    if (frame) {
+      centerRef.current = frame.center;
+      zoomRef.current = frame.zoom;
       followRef.current = false;
-      setNote("Saved view. Search a place, or tap Find me.");
+      setNote(farmNote(frame));
     } else {
       followRef.current = true;
+      setPinned("");
       setNote("Finding you…");
     }
   }, [snap.activeFarmId]);
@@ -847,7 +898,7 @@ export function FieldPlan({
             <ChevronLeft className="size-5" />
           </button>
           <div className="min-w-0">
-            <h1 className="text-xl font-semibold">Outline fields</h1>
+            <h1 className="text-xl font-semibold">{title}</h1>
             <p className="truncate text-sm text-muted">{note}</p>
           </div>
         </div>
@@ -872,11 +923,12 @@ export function FieldPlan({
               return;
             }
             const next = engine.snap();
-            if (next.activeFarmId === id && next.farmCenter) {
-              centerRef.current = { lng: next.farmCenter.lng, lat: next.farmCenter.lat };
-              zoomRef.current = next.farmZoom;
+            const frame = frameFarm(next.rings, next.farmCenter, next.farmZoom);
+            if (next.activeFarmId === id && frame) {
+              centerRef.current = frame.center;
+              zoomRef.current = frame.zoom;
               followRef.current = false;
-              setNote("Saved view. Search a place, or tap Find me.");
+              setNote(farmNote(frame));
               return;
             }
             followRef.current = true;

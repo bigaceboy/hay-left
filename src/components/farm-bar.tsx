@@ -8,6 +8,7 @@ export function FarmBar({
   className = "mt-4",
   compact = false,
   onPick,
+  onView,
   hereLabel,
   selectedId,
 }: {
@@ -16,6 +17,8 @@ export function FarmBar({
   compact?: boolean;
   /** Called after a choice, including the farm that was already showing. Empty id is the here choice. */
   onPick?: (id: string) => void;
+  /** Opens the farm map without leaving the name row. */
+  onView?: () => void;
   /** Extra first row, used by Outline so the map can follow GPS until a farm is picked. */
   hereLabel?: string;
   /** Selected option when `hereLabel` is set. "" selects that row. */
@@ -63,6 +66,15 @@ export function FarmBar({
       {gps && <p className="mt-2 text-sm text-muted">End the GPS run before switching farms.</p>}
       {!compact && (
       <div className="mt-2 flex flex-wrap gap-2">
+        {onView && !renaming && (
+          <button
+            type="button"
+            onClick={onView}
+            className="h-10 rounded-full bg-amber px-3 text-sm font-semibold text-amber-ink"
+          >
+            View farm
+          </button>
+        )}
         {renaming ? (
           <form
             className="flex min-w-0 flex-1 gap-2"
