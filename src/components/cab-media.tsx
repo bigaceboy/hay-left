@@ -1,9 +1,14 @@
-import { createContext, useContext, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import {
+  clipboardYoutubeUrl,
   httpMediaUrl,
   parseYoutubeId,
   readYoutubePlayerState,
+  readYoutubeSeconds,
+  readYoutubeSpot,
+  shouldResumeYoutube,
+  writeYoutubeSpot,
   youtubeEmbedUrl,
   youtubeHoldsWake,
   youtubeMessageOrigin,
@@ -103,6 +108,9 @@ export function CabMediaProvider({ children }: { children: ReactNode }) {
     setYoutube: (youtube) => {
       setSaved((prev) => ({ ...prev, youtube }));
       setPlaying(false);
+      const nextId = parseYoutubeId(youtube);
+      const spot = readYoutubeSpot();
+      if (spot && nextId && spot.id !== nextId) writeYoutubeSpot("", 0);
     },
     setPodcast: (podcast) => {
       setSaved((prev) => ({ ...prev, podcast }));
@@ -121,6 +129,21 @@ function useCabMedia(): CabMediaApi {
   return api;
 }
 
+async function pasteClipboardYoutube(setYoutube: (value: string) => void) {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.readText) return;
+  try {
+    const url = clipboardYoutubeUrl(await navigator.clipboard.readText());
+    if (url) setYoutube(url);
+  } catch {
+    /* The phone did not share the clipboard. The box still takes a paste. */
+  }
+}
+
+function openListen(media: CabMediaApi) {
+  media.setSheet(true);
+  if (media.mode === "youtube") void pasteClipboardYoutube(media.setYoutube);
+}
+
 export function ListenButton({ compact = false }: { compact?: boolean }) {
   const media = useCabMedia();
   const label = modeLabel(media.mode) + (media.playing ? " · playing" : "");
@@ -128,7 +151,7 @@ export function ListenButton({ compact = false }: { compact?: boolean }) {
     return (
       <button
         type="button"
-        onClick={() => media.setSheet(true)}
+        onClick={() => openListen(media)}
         className="flex h-12 items-center justify-center rounded-xl border border-line bg-surface px-3 text-base font-semibold"
       >
         Listen · {label}
@@ -138,7 +161,7 @@ export function ListenButton({ compact = false }: { compact?: boolean }) {
   return (
     <button
       type="button"
-      onClick={() => media.setSheet(true)}
+      onClick={() => openListen(media)}
       className="mt-3 flex min-h-16 w-full items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-4 py-3 text-left"
     >
       <span>
@@ -157,10 +180,34 @@ export function CabMediaLayer() {
   setPlayingRef.current = media.setPlaying;
   const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
   const [spot, setSpot] = useState({ left: 12, top: 168 });
+  const fileRef = useRef<HTMLInputElement>(null);
+  const localUrlRef = useRef("");
+  const playedRef = useRef(0);
+  const lowSamples = useRef(0);
+  const resumeCheck = useRef(false);
+  const resumeFor = useRef<{ id: string; seconds: number } | null>(null);
   const [note, setNote] = useState("");
+  const [localEpisode, setLocalEpisode] = useState<{ url: string; name: string } | null>(null);
   const youtubeId = media.mode === "youtube" ? parseYoutubeId(media.youtube) : null;
   const podcastUrl = media.mode === "podcast" ? httpMediaUrl(media.podcast) : null;
   const origin = typeof window === "undefined" ? "" : window.location.origin;
+  if (youtubeId && resumeFor.current?.id !== youtubeId) {
+    const saved = readYoutubeSpot();
+    resumeFor.current = { id: youtubeId, seconds: saved?.id === youtubeId ? saved.seconds : 0 };
+  }
+  const youtubeSrc = youtubeId ? youtubeEmbedUrl(youtubeId, origin, resumeFor.current?.seconds ?? 0) : "";
+
+  const postCommand = (func: string, args: unknown[] = []) => {
+    const frame = frameRef.current?.contentWindow;
+    if (!frame) return;
+    frame.postMessage(JSON.stringify({ event: "command", func, args }), "*");
+  };
+
+  const rememberTime = (id: string, seconds: number) => {
+    if (!(seconds >= 0)) return;
+    playedRef.current = seconds;
+    writeYoutubeSpot(id, seconds);
+  };
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -168,17 +215,79 @@ export function CabMediaLayer() {
       if (!youtubeMessageOrigin(event.origin)) return;
       if (frameRef.current && event.source !== frameRef.current.contentWindow) return;
       const playerState = readYoutubePlayerState(event.data);
-      if (playerState == null) return;
-      setPlayingRef.current(youtubeHoldsWake(playerState));
+      if (playerState != null) setPlayingRef.current(youtubeHoldsWake(playerState));
+      const seconds = readYoutubeSeconds(event.data);
+      const id = resumeFor.current?.id;
+      if (seconds == null || !id) return;
+      const kept = Math.max(playedRef.current, resumeFor.current?.seconds ?? 0);
+      if (resumeCheck.current && shouldResumeYoutube(seconds, kept)) {
+        resumeCheck.current = false;
+        postCommand("seekTo", [Math.floor(kept), true]);
+        return;
+      }
+      // A reload can report 0 before the saved place is restored. One low sample is not a rewind.
+      if (seconds < 1.5 && kept >= 8) {
+        lowSamples.current += 1;
+        if (lowSamples.current < 4) return;
+      }
+      lowSamples.current = 0;
+      rememberTime(id, seconds);
+    };
+    const askTime = () => postCommand("getCurrentTime");
+    const onHide = () => {
+      const id = resumeFor.current?.id;
+      if (id && playedRef.current > 0) writeYoutubeSpot(id, playedRef.current);
+      askTime();
+    };
+    const onShow = () => {
+      if (activeMode !== "youtube" || !resumeFor.current?.id) return;
+      resumeCheck.current = true;
+      askTime();
+    };
+    const onVis = () => {
+      if (document.visibilityState === "hidden") onHide();
+      else onShow();
     };
     window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
+    window.addEventListener("pagehide", onHide);
+    document.addEventListener("visibilitychange", onVis);
+    const timer = window.setInterval(askTime, 2000);
+    return () => {
+      window.removeEventListener("message", onMessage);
+      window.removeEventListener("pagehide", onHide);
+      document.removeEventListener("visibilitychange", onVis);
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (localUrlRef.current) URL.revokeObjectURL(localUrlRef.current);
+    };
   }, []);
 
   const choose = (mode: Mode) => {
     media.setPlaying(false);
     media.setMode(mode);
     setNote("");
+    if (mode === "youtube") void pasteClipboardYoutube(media.setYoutube);
+    if (mode !== "podcast" && localUrlRef.current) {
+      URL.revokeObjectURL(localUrlRef.current);
+      localUrlRef.current = "";
+      setLocalEpisode(null);
+    }
+  };
+
+  const onEpisode = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (localUrlRef.current) URL.revokeObjectURL(localUrlRef.current);
+    const url = URL.createObjectURL(file);
+    localUrlRef.current = url;
+    setLocalEpisode({ url, name: file.name });
+    setNote(file.name);
+    media.setSheet(false);
   };
 
   const onDragDown = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -220,11 +329,15 @@ export function CabMediaLayer() {
           <iframe
             ref={frameRef}
             title="YouTube"
-            src={youtubeEmbedUrl(youtubeId, origin)}
+            src={youtubeSrc}
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
             allowFullScreen
             onLoad={() => {
-              frameRef.current?.contentWindow?.postMessage('{"event":"listening","id":1,"channel":"widget"}', "*");
+              const frame = frameRef.current?.contentWindow;
+              if (!frame) return;
+              frame.postMessage('{"event":"listening","id":1,"channel":"widget"}', "*");
+              const seconds = resumeFor.current?.seconds ?? 0;
+              if (seconds >= 1) frame.postMessage(JSON.stringify({ event: "command", func: "seekTo", args: [seconds, true] }), "*");
             }}
             className="aspect-video w-full bg-black"
           />
@@ -232,7 +345,7 @@ export function CabMediaLayer() {
         </div>
       )}
 
-      {media.mode === "podcast" && podcastUrl && (
+      {media.mode === "podcast" && (localEpisode || podcastUrl) && (
         <div
           className="fixed z-[24] w-64 overflow-hidden rounded-xl border border-line bg-surface p-2 shadow-lg"
           style={{ left: spot.left, top: spot.top }}
@@ -245,14 +358,14 @@ export function CabMediaLayer() {
             }}
             className="mb-1 flex cursor-grab touch-none items-center justify-between gap-2 text-xs font-semibold"
           >
-            <span>Podcast</span>
+            <span className="truncate">{localEpisode ? localEpisode.name : "Podcast"}</span>
             <button type="button" onClick={() => choose("off")} className="rounded-md px-2 py-1 text-muted">
               Stop
             </button>
           </div>
           <audio
-            key={podcastUrl}
-            src={podcastUrl}
+            key={localEpisode?.url ?? podcastUrl}
+            src={localEpisode?.url ?? podcastUrl ?? undefined}
             controls
             preload="none"
             className="w-full"
@@ -336,7 +449,24 @@ export function CabMediaLayer() {
                   media.setSheet(!url);
                 }}
               >
-                <label className="text-sm text-muted" htmlFor="cab-podcast">
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="audio/*,.mp3,.m4a,.m4b,.aac,.ogg,.wav"
+                  className="sr-only"
+                  onChange={onEpisode}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileRef.current?.click()}
+                  className="mt-3 flex h-12 w-full items-center justify-center rounded-xl border border-line bg-bg text-base font-semibold"
+                >
+                  Downloaded on this phone
+                </button>
+                <p className="mt-1 text-sm text-muted">
+                  Opens the phone’s audio list. Pocket Casts keeps its downloads inside that app, so an episode shows up here only when the phone shares it.
+                </p>
+                <label className="mt-3 block text-sm text-muted" htmlFor="cab-podcast">
                   Episode audio link
                 </label>
                 <input
@@ -345,12 +475,19 @@ export function CabMediaLayer() {
                   onFocus={() => {
                     if (media.podcast) media.setPodcast("");
                   }}
-                  onChange={(event) => media.setPodcast(event.target.value)}
+                  onChange={(event) => {
+                    if (localUrlRef.current) {
+                      URL.revokeObjectURL(localUrlRef.current);
+                      localUrlRef.current = "";
+                      setLocalEpisode(null);
+                    }
+                    media.setPodcast(event.target.value);
+                  }}
                   placeholder="https://…/episode.mp3"
                   aria-label="Podcast audio link"
                   className="mt-1 h-12 w-full rounded-xl border border-line bg-bg px-3 text-base"
                 />
-                <p className="mt-1 text-sm text-muted">Use the file address, usually an .mp3, not the show’s web page.</p>
+                <p className="mt-1 text-sm text-muted">Or paste a file address, usually an .mp3, not the show’s web page.</p>
                 <button
                   type="submit"
                   className="mt-2 flex h-12 w-full items-center justify-center rounded-xl border border-transparent bg-amber text-base font-semibold text-amber-ink"

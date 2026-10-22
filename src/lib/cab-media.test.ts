@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  clipboardYoutubeUrl,
   httpMediaUrl,
   parseYoutubeId,
   readYoutubePlayerState,
+  readYoutubeSeconds,
+  shouldResumeYoutube,
   youtubeEmbedUrl,
   youtubeHoldsWake,
   youtubeMessageOrigin,
@@ -37,6 +40,27 @@ describe("youtube links", () => {
     assert.equal(url.searchParams.get("enablejsapi"), "1");
     assert.equal(url.searchParams.get("playsinline"), "1");
     assert.equal(url.searchParams.get("origin"), "https://hay-left.netlify.app");
+    assert.equal(url.searchParams.get("start"), null);
+  });
+
+  it("starts a returning video where it left off", () => {
+    const url = new URL(youtubeEmbedUrl(ID, "https://hay-left.netlify.app", 95.8));
+    assert.equal(url.searchParams.get("start"), "95");
+    assert.equal(new URL(youtubeEmbedUrl(ID, "https://hay-left.netlify.app", 0)).searchParams.get("start"), null);
+  });
+
+  it("reads a copied youtube link and ignores other clipboard text", () => {
+    assert.equal(clipboardYoutubeUrl(`  https://youtu.be/${ID}  `), `https://youtu.be/${ID}`);
+    assert.equal(clipboardYoutubeUrl("see you at the farm"), null);
+  });
+
+  it("keeps the saved place only when the player has jumped back to the start", () => {
+    assert.equal(shouldResumeYoutube(0.2, 40), true);
+    assert.equal(shouldResumeYoutube(40, 40), false);
+    assert.equal(shouldResumeYoutube(0, 3), false);
+    assert.equal(shouldResumeYoutube(null, 40), false);
+    assert.equal(readYoutubeSeconds({ event: "infoDelivery", info: { currentTime: 12.5, playerState: 1 } }), 12.5);
+    assert.equal(readYoutubeSeconds({ event: "onStateChange", info: 2 }), null);
   });
 
   it("treats playing and buffering as holding the screen", () => {

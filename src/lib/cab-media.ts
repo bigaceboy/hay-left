@@ -28,14 +28,64 @@ export function parseYoutubeId(raw: string): string | null {
   return /^[A-Za-z0-9_-]{11}$/.test(next) ? next : null;
 }
 
-export function youtubeEmbedUrl(id: string, origin: string): string {
+export function clipboardYoutubeUrl(text: string): string | null {
+  const trimmed = text.trim();
+  return parseYoutubeId(trimmed) ? trimmed : null;
+}
+
+export function youtubeEmbedUrl(id: string, origin: string, startSeconds = 0): string {
   const url = new URL(`https://www.youtube-nocookie.com/embed/${id}`);
   url.searchParams.set("enablejsapi", "1");
   url.searchParams.set("playsinline", "1");
   url.searchParams.set("rel", "0");
   url.searchParams.set("modestbranding", "1");
   if (origin) url.searchParams.set("origin", origin);
+  const start = Math.floor(startSeconds);
+  if (start >= 1 && start < 12 * 60 * 60) url.searchParams.set("start", String(start));
   return url.toString();
+}
+
+const YOUTUBE_SPOT_KEY = "hayline.youtube.spot";
+
+function browserStorage(): Storage | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** Last place in the current video. Survives a reload after the phone has slept. */
+export function readYoutubeSpot(): { id: string; seconds: number } | null {
+  const store = browserStorage();
+  if (!store) return null;
+  try {
+    const parsed = JSON.parse(store.getItem(YOUTUBE_SPOT_KEY) || "null") as { id?: unknown; seconds?: unknown } | null;
+    if (!parsed || typeof parsed.id !== "string" || !parsed.id) return null;
+    const seconds = typeof parsed.seconds === "number" && parsed.seconds >= 0 ? Math.floor(parsed.seconds) : 0;
+    return { id: parsed.id, seconds };
+  } catch {
+    return null;
+  }
+}
+
+export function writeYoutubeSpot(id: string, seconds: number): void {
+  const store = browserStorage();
+  if (!store) return;
+  if (!id) {
+    store.removeItem(YOUTUBE_SPOT_KEY);
+    return;
+  }
+  const safe = Math.max(0, Math.min(12 * 60 * 60, Math.floor(seconds)));
+  store.setItem(YOUTUBE_SPOT_KEY, JSON.stringify({ id, seconds: safe }));
+}
+
+/** The player jumped back to the start. A short pause that kept its place reports a later time. */
+export function shouldResumeYoutube(reportedSeconds: number | null, savedSeconds: number): boolean {
+  if (!(savedSeconds >= 8)) return false;
+  if (reportedSeconds == null) return false;
+  return reportedSeconds < 1.5;
 }
 
 /** Playing or buffering. Paused, ended, and cued do not hold the screen. */
@@ -52,7 +102,7 @@ export function youtubeMessageOrigin(origin: string): boolean {
   }
 }
 
-export function readYoutubePlayerState(data: unknown): number | null {
+function youtubeMessage(data: unknown): { event?: unknown; info?: unknown } | null {
   let msg: unknown = data;
   if (typeof msg === "string") {
     try {
@@ -62,13 +112,26 @@ export function readYoutubePlayerState(data: unknown): number | null {
     }
   }
   if (!msg || typeof msg !== "object") return null;
-  const rec = msg as { event?: unknown; info?: unknown };
+  return msg as { event?: unknown; info?: unknown };
+}
+
+export function readYoutubePlayerState(data: unknown): number | null {
+  const rec = youtubeMessage(data);
+  if (!rec) return null;
   if (rec.event === "onStateChange" && typeof rec.info === "number") return rec.info;
   if (rec.event === "infoDelivery" && rec.info && typeof rec.info === "object") {
     const playerState = (rec.info as { playerState?: unknown }).playerState;
     if (typeof playerState === "number") return playerState;
   }
   return null;
+}
+
+export function readYoutubeSeconds(data: unknown): number | null {
+  const rec = youtubeMessage(data);
+  if (!rec || rec.event !== "infoDelivery" || !rec.info || typeof rec.info !== "object") return null;
+  const currentTime = (rec.info as { currentTime?: unknown }).currentTime;
+  if (typeof currentTime !== "number" || !Number.isFinite(currentTime) || currentTime < 0) return null;
+  return currentTime;
 }
 
 /** http(s) only. The audio element tries the link; a page that is not an audio file fails in the player. */

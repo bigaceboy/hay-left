@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { nextTravelHeading, panForFinger, travelCourse, wrapAngle } from "./geo.ts";
+import { nextTravelHeading, panForFinger, progressCameraTarget, travelCourse, wrapAngle } from "./geo.ts";
 import { patchRect } from "./imagery.ts";
 
 describe("travel heading", () => {
@@ -34,6 +34,35 @@ describe("map pan", () => {
     const next = panForFinger(0, 0, 20, -10, 2, 0);
     assert.equal(next.x, -10);
     assert.equal(next.y, -5);
+  });
+});
+
+describe("progress camera", () => {
+  const tractor = { x: 12, y: 40 };
+  const field = { x: 0, y: 0 };
+
+  it("opens GPS Progress on the tractor", () => {
+    const target = progressCameraTarget({
+      progress: true,
+      review: false,
+      hasFix: true,
+      tractor,
+      anchor: null,
+      fieldCenter: field,
+    });
+    assert.deepEqual(target, tractor);
+  });
+
+  it("holds a pan and still frames a saved review on the field", () => {
+    const anchor = { x: 8, y: 8 };
+    assert.deepEqual(
+      progressCameraTarget({ progress: true, review: false, hasFix: true, tractor, anchor, fieldCenter: field }),
+      anchor,
+    );
+    assert.deepEqual(
+      progressCameraTarget({ progress: true, review: true, hasFix: true, tractor, anchor: null, fieldCenter: field }),
+      field,
+    );
   });
 });
 

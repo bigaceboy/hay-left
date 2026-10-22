@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { Compass, Crosshair, Minus, Plus } from "lucide-react";
 import { engine } from "@/lib/engine";
-import { fromLocal, nearestSwath, panForFinger, toLocal, type LngLat, type XY } from "@/lib/geo";
+import { fromLocal, nearestSwath, panForFinger, progressCameraTarget, toLocal, type LngLat, type XY } from "@/lib/geo";
 import { tilePatch, type TileEntry } from "@/lib/imagery";
 
 const tileCache = new Map<string, TileEntry>();
@@ -139,9 +139,23 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
     let didFit = false;
     let lockKey = "";
     let lockCenter: XY | null = null;
+    let camAnchor: XY | null = null;
     let panX = 0;
     let panY = 0;
     let viewRot = 0;
+    const releaseFollow = () => {
+      if (camAnchor || lockFieldRef.current) return;
+      const sc = engine.scene();
+      if (sc.trackMode !== "progress" || !sc.hasFix) return;
+      camAnchor = { x: sc.x, y: sc.y };
+      panX = 0;
+      panY = 0;
+    };
+    const jumpToMe = () => {
+      camAnchor = null;
+      panX = 0;
+      panY = 0;
+    };
     const fitOnce = () => {
       if (didFit || wrap.clientWidth < 2 || wrap.clientHeight < 2) return;
       fitField();
@@ -201,14 +215,21 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
           headingUp.current = false;
           panX = 0;
           panY = 0;
+          camAnchor = null;
         }
       }
       const ppm = ppmRef.current;
       const anchorY = fieldLock ? h * 0.5 : h * 0.62;
-      const baseX = fieldLock && lockCenter ? lockCenter.x : sc.x;
-      const baseY = fieldLock && lockCenter ? lockCenter.y : sc.y;
-      const camX = baseX + panX;
-      const camY = baseY + panY;
+      const target = progressCameraTarget({
+        progress: sc.trackMode === "progress",
+        review: lockFieldRef.current,
+        hasFix: sc.hasFix,
+        tractor: { x: sc.x, y: sc.y },
+        anchor: camAnchor,
+        fieldCenter: fieldLock && lockCenter ? lockCenter : null,
+      });
+      const camX = target.x + panX;
+      const camY = target.y + panY;
       const rot = !fieldLock && headingUp.current ? sc.heading : 0;
       viewRot = rot;
       ctx.save();
@@ -449,12 +470,16 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       fit() {
         panX = 0;
         panY = 0;
+        camAnchor = null;
         lockKey = "";
         didFit = true;
         const sc = engine.scene();
         const locked = lockFieldRef.current || (sc.trackMode === "progress" && sc.boundaryClosed && sc.boundary.length >= 3);
         if (!locked) fitField();
         headingUp.current = false;
+      },
+      findMe() {
+        jumpToMe();
       },
       follow() {
         workingZoom();
@@ -479,7 +504,8 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
     };
     const onButton = (target: EventTarget | null) =>
       target instanceof Element && Boolean(target.closest("button"));
-    const shift = (dx: number, dy: number) => {
+    const shift = (dx: number, dy: number, grab: boolean) => {
+      if (grab) releaseFollow();
       const next = panForFinger(panX, panY, dx, dy, ppmRef.current, viewRot);
       panX = next.x;
       panY = next.y;
@@ -507,13 +533,13 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
         const dist = Math.hypot(p.x - q.x, p.y - q.y);
         const mid = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
         if (dist > 0) clampZoom(dist / pinchDist);
-        shift(mid.x - pinchMid.x, mid.y - pinchMid.y);
+        shift(mid.x - pinchMid.x, mid.y - pinchMid.y, false);
         pinchDist = dist;
         pinchMid = mid;
         return;
       }
       if (pointers.size !== 1) return;
-      shift(e.clientX - prev.x, e.clientY - prev.y);
+      shift(e.clientX - prev.x, e.clientY - prev.y, true);
     };
     const onUp = (e: PointerEvent) => {
       pointers.delete(e.pointerId);
@@ -532,6 +558,12 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       if (onButton(e.target)) return;
       if (e.cancelable) e.preventDefault();
     };
+    const onVis = () => {
+      if (document.visibilityState !== "visible" || lockFieldRef.current) return;
+      if (engine.scene().trackMode !== "progress") return;
+      jumpToMe();
+    };
+    document.addEventListener("visibilitychange", onVis);
     wrap.addEventListener("pointerdown", onDown);
     wrap.addEventListener("pointermove", onMove);
     wrap.addEventListener("pointerup", onUp);
@@ -550,6 +582,7 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
       wrap.removeEventListener("touchstart", onTouchStart);
       wrap.removeEventListener("touchmove", onTouchMove);
       wrap.removeEventListener("wheel", onWheel);
+      document.removeEventListener("visibilitychange", onVis);
       mapApi = null;
     };
   }, []);
@@ -568,7 +601,13 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
         <MapBtn label="Zoom out" onClick={() => mapApi?.zoom(0.8)}>
           <Minus />
         </MapBtn>
-        <MapBtn label="Fit field" onClick={() => mapApi?.fit()}>
+        <MapBtn
+          label={!lockField && engine.snap().trackMode === "progress" ? "Find me" : "Fit field"}
+          onClick={() => {
+            if (!lockField && engine.snap().trackMode === "progress") mapApi?.findMe();
+            else mapApi?.fit();
+          }}
+        >
           <Crosshair />
         </MapBtn>
         <MapBtn label="Toggle heading up" onClick={() => mapApi?.toggleHeading()}>
@@ -582,6 +621,7 @@ export function GuidanceMap({ lockField = false }: { lockField?: boolean }) {
 let mapApi: {
   zoom: (factor: number) => void;
   fit: () => void;
+  findMe: () => void;
   follow: () => void;
   toggleHeading: () => void;
 } | null = null;

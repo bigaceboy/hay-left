@@ -67,6 +67,29 @@ export function panForFinger(
   };
 }
 
+/**
+ * GPS Progress keeps the photo and the outline locked together.
+ * Until the farmer pans, the camera sits on the tractor instead of the field center.
+ * A saved review keeps the field center. Pan is applied by the caller.
+ */
+export function progressCameraTarget(input: {
+  progress: boolean;
+  review: boolean;
+  hasFix: boolean;
+  tractor: XY;
+  anchor: XY | null;
+  fieldCenter: XY | null;
+}): XY {
+  if (!input.progress || input.review) {
+    if (input.fieldCenter) return input.fieldCenter;
+    return input.tractor;
+  }
+  if (input.anchor) return input.anchor;
+  if (input.hasFix) return input.tractor;
+  if (input.fieldCenter) return input.fieldCenter;
+  return input.tractor;
+}
+
 export function toLocal(origin: LngLat, lng: number, lat: number): XY {
   const mPerLng = M_PER_DEG_LAT * Math.cos((origin.lat * Math.PI) / 180);
   return {
