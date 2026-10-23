@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { format } from "date-fns";
 import {
   ChevronLeft,
@@ -15,6 +15,7 @@ import { CabMediaLayer, CabMediaProvider, ListenButton } from "@/components/cab-
 import { FieldPlan } from "@/components/field-plan";
 import { MachinePicker } from "@/components/machine-picker";
 import { engine, type Job, type SessionRec, type Snap } from "@/lib/engine";
+import { GOOD_ACCURACY_M, locateField, type LocateDecision } from "@/lib/field-locate";
 import { formatWidth, jobNoun, machineById } from "@/lib/equipment";
 import { M_PER_FT, areaOf, lengthOf, mpsToKmh, mpsToMph, type Units } from "@/lib/geo";
 
@@ -35,7 +36,7 @@ function jobMeta(job: Job): (typeof JOBS)[number] {
 
 const PRESETS = [5, 6, 7, 9, 10, 12, 15];
 
-type View = "home" | "work" | "fields" | "history" | "recap" | "plan" | "pick";
+type View = "home" | "work" | "fields" | "history" | "recap" | "plan" | "pick" | "locate";
 
 function useSnap(): Snap {
   return useSyncExternalStore(engine.subscribe, engine.snap, engine.snap);
@@ -211,8 +212,12 @@ export function HaylineApp() {
         <Home
           snap={snap}
           onGps={() => {
-            engine.startGps();
-            openWork();
+            if (snap.trackMode === "guide") {
+              engine.startGps();
+              openWork();
+              return;
+            }
+            setView("locate");
           }}
           onReturn={openWork}
           onPractice={() => {
@@ -242,6 +247,13 @@ export function HaylineApp() {
           }}
           onHistory={() => setView("history")}
           onRig={() => setRig(true)}
+        />
+      )}
+      {view === "locate" && (
+        <FieldLocate
+          snap={snap}
+          onCancel={() => setView("home")}
+          onLogged={openWork}
         />
       )}
       {view === "work" && (
@@ -555,6 +567,178 @@ function WorkRename({ fieldId, fieldName }: { fieldId: string | null; fieldName:
   );
 }
 
+function FieldLocate({
+  snap,
+  onCancel,
+  onLogged,
+}: {
+  snap: Snap;
+  onCancel: () => void;
+  onLogged: () => void;
+}) {
+  const [phase, setPhase] = useState<"wait" | "ask">("wait");
+  const [accuracy, setAccuracy] = useState<number | null>(null);
+  const [decision, setDecision] = useState<LocateDecision | null>(null);
+  const onLoggedRef = useRef(onLogged);
+  onLoggedRef.current = onLogged;
+
+  useEffect(() => {
+    let cancelled = false;
+    let watch: number | null = null;
+    let timer = 0;
+    const finish = (point: { lng: number; lat: number; accuracy: number } | null) => {
+      if (cancelled) return;
+      cancelled = true;
+      if (watch != null) navigator.geolocation.clearWatch(watch);
+      window.clearTimeout(timer);
+      const result = locateField(
+        point ? { lng: point.lng, lat: point.lat } : null,
+        point ? point.accuracy : null,
+        engine.fieldShapes(),
+      );
+      if (result.action === "log" && engine.beginLoggedField(result.field.id)) {
+        onLoggedRef.current();
+        return;
+      }
+      setAccuracy(point?.accuracy ?? null);
+      setDecision(result.action === "ask" ? result : locateField(null, null, engine.fieldShapes()));
+      setPhase("ask");
+    };
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      finish(null);
+      return;
+    }
+    let best: { lng: number; lat: number; accuracy: number } | null = null;
+    timer = window.setTimeout(() => finish(best), 12000);
+    watch = navigator.geolocation.watchPosition(
+      (pos) => {
+        const sample = {
+          lng: pos.coords.longitude,
+          lat: pos.coords.latitude,
+          accuracy: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : 9999,
+        };
+        if (!best || sample.accuracy < best.accuracy) {
+          best = sample;
+          if (!cancelled) setAccuracy(sample.accuracy);
+        }
+        if (sample.accuracy <= GOOD_ACCURACY_M) finish(sample);
+      },
+      (err) => {
+        if (err.code === 1) finish(best);
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
+    );
+    return () => {
+      cancelled = true;
+      if (watch != null) navigator.geolocation.clearWatch(watch);
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  const logField = (id: string) => {
+    if (!engine.beginLoggedField(id)) return;
+    onLogged();
+  };
+
+  if (phase === "wait" || !decision || decision.action !== "ask") {
+    return (
+      <main className="mx-auto flex min-h-dvh w-full max-w-lg flex-col px-4 pt-6 safe-b">
+        <h1 className="text-3xl font-semibold tracking-tight">Finding your field</h1>
+        <p className="mt-2 text-sm text-muted">
+          Waiting for a GPS fix tight enough to choose a field. Nothing is logged until that is clear.
+        </p>
+        <p className="num mt-8 text-5xl">{accuracy == null ? "—" : Math.round(accuracy) + " m"}</p>
+        <p className="mt-1 text-sm text-muted">Accuracy. {GOOD_ACCURACY_M} m or better picks the field.</p>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="mt-auto mb-4 flex h-14 items-center justify-center rounded-xl border border-line bg-surface text-base font-semibold"
+        >
+          Cancel
+        </button>
+      </main>
+    );
+  }
+
+  const farmName = (id: string | null) => snap.farms.find((farm) => farm.id === id)?.name ?? "";
+  const badge = decision.reason === "overlap" ? "Best match" : "Nearest";
+  const lead =
+    decision.reason === "overlap"
+      ? "You are inside more than one field. The deepest match is highlighted."
+      : decision.reason === "poor-fix"
+        ? "GPS is not tight enough" +
+          (accuracy != null && accuracy < 9000 ? " (" + Math.round(accuracy) + " m)" : "") +
+          ". Pick the field so nothing is logged to the wrong one."
+        : decision.reason === "no-fix"
+          ? "No GPS fix yet. Pick the field to log."
+          : "You are not inside a saved field. The nearest one is highlighted.";
+
+  return (
+    <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto px-4 pt-6 safe-b">
+      <h1 className="text-3xl font-semibold tracking-tight">Which field?</h1>
+      <p className="mt-2 text-sm text-muted">{lead}</p>
+      <ul className="mt-4 grid gap-2">
+        {decision.ranked.length === 0 ? (
+          <li className="rounded-xl border border-dashed border-line px-3 py-4 text-sm text-muted">
+            No saved fields yet.
+          </li>
+        ) : (
+          decision.ranked.map((hit) => {
+            const highlighted = hit.id === decision.highlightId;
+            const farm = snap.farms.length > 1 ? farmName(hit.farmId) : "";
+            const where = hit.inside
+              ? "You are inside this field"
+              : Number.isFinite(hit.meters)
+                ? lenText(hit.meters, snap.units) + " away"
+                : "No saved location";
+            return (
+              <li key={hit.id}>
+                <button
+                  type="button"
+                  aria-current={highlighted ? "true" : undefined}
+                  onClick={() => logField(hit.id)}
+                  className={
+                    "flex min-h-14 w-full items-center justify-between gap-3 rounded-xl border px-3 py-3 text-left " +
+                    (highlighted ? "border-green bg-surface ring-2 ring-green" : "border-line bg-surface")
+                  }
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate font-semibold">{hit.name}</span>
+                    <span className="block text-sm text-muted">
+                      {where}
+                      {farm ? " · " + farm : ""}
+                    </span>
+                  </span>
+                  <span className={"shrink-0 text-sm font-semibold " + (highlighted ? "text-green" : "text-amber")}>
+                    {highlighted ? badge : "Log"}
+                  </span>
+                </button>
+              </li>
+            );
+          })
+        )}
+      </ul>
+      <button
+        type="button"
+        onClick={() => {
+          engine.startHere();
+          onLogged();
+        }}
+        className="mt-3 flex h-14 w-full items-center justify-center rounded-xl border border-line bg-surface text-base font-semibold"
+      >
+        None of these — log where I am
+      </button>
+      <button
+        type="button"
+        onClick={onCancel}
+        className="mt-2 mb-4 flex h-14 w-full items-center justify-center rounded-xl border border-line bg-surface-2 text-base font-semibold"
+      >
+        Cancel
+      </button>
+    </main>
+  );
+}
+
 function Home({
   snap,
   onGps,
@@ -751,11 +935,13 @@ function Home({
         <p className="text-center text-sm text-muted">
           {gpsRunning
             ? "GPS stays on. End the run from the map when you are done."
-            : snap.jobCount > 0
-              ? "Starts the job on " + (snap.continueName ?? "the outlined fields")
-              : snap.continueName
-                ? "Continues " + snap.continueName
-                : "Starts a new field when the fix locks"}
+            : progress
+              ? "Finds the field you are in, then logs that one."
+              : snap.jobCount > 0
+                ? "Starts the job on " + (snap.continueName ?? "the outlined fields")
+                : snap.continueName
+                  ? "Continues " + snap.continueName
+                  : "Starts a new field when the fix locks"}
         </p>
         <button
           type="button"
@@ -1117,6 +1303,11 @@ function ProgressWork({
             <Settings className="size-5" />
           </button>
         </div>
+        {snap.message?.startsWith("Logging:") && (
+          <p role="status" className="mt-2 rounded-xl bg-green px-3 py-2 text-center text-sm font-semibold text-green-ink">
+            {snap.message}
+          </p>
+        )}
         <div className="mt-2 grid grid-cols-4 gap-1">
           <Readout k="Covered" v={areaText(snap.cuttingM2, snap.units)} u={unit} />
           <Readout k="Left" v={leftM2 == null ? "—" : areaText(leftM2, snap.units)} u={leftM2 == null ? "outline field" : unit} />
@@ -1139,13 +1330,35 @@ function ProgressWork({
       </div>
       <div className="map-stage relative min-h-0">
         <GuidanceMap />
-        {snap.message && (
+        {snap.message && !snap.message.startsWith("Logging:") && (
           <p className="pointer-events-none absolute bottom-3 left-3 right-16 rounded-xl border border-line bg-surface px-3 py-2 text-sm">
             {snap.message}
           </p>
         )}
       </div>
       <div className="controls grid gap-2 border-t border-line bg-bg p-2 safe-b">
+        {snap.switchOffer && (
+          <div className="rounded-xl border border-amber bg-surface px-3 py-3">
+            <p className="text-sm font-semibold">You entered {snap.switchOffer.name}.</p>
+            <p className="mt-1 text-sm text-muted">Switch logging to that field?</p>
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => engine.acceptFieldSwitch()}
+                className="h-12 rounded-xl bg-green text-base font-semibold text-green-ink"
+              >
+                Switch
+              </button>
+              <button
+                type="button"
+                onClick={() => engine.stayOnField()}
+                className="h-12 rounded-xl border border-line bg-surface-2 text-base font-semibold"
+              >
+                Stay
+              </button>
+            </div>
+          </div>
+        )}
         <WakeNotice wake={snap.wake} />
         <ListenButton compact />
         <div className="grid grid-cols-2 gap-2">

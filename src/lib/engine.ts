@@ -27,6 +27,7 @@ import {
   type Units,
   type XY,
 } from "@/lib/geo";
+import { advanceCrossing, GOOD_ACCURACY_M, type LocateField } from "@/lib/field-locate";
 import { FIELD_COLORS, fieldColor, isFieldColor, settleFarms, type FarmRec } from "@/lib/farms";
 import { classifyGpsJump, coarseGpsSample, staleGpsSample } from "@/lib/gps-jump";
 import {
@@ -160,6 +161,8 @@ export type Snap = {
   fieldLeftSec: number | null;
   hereName: string | null;
   hereLeftSec: number | null;
+  /** Set while a GPS Progress run has driven into a different outlined field. */
+  switchOffer: { id: string; name: string } | null;
   paceMps: number;
   rings: PlanRing[];
   farms: { id: string; name: string }[];
@@ -365,6 +368,11 @@ let holdCoast = false;
 let clockTimer = 0;
 let persistTimer = 0;
 let watchId = 0;
+let crossSeenInside = false;
+let crossStreakId: string | null = null;
+let crossStreak = 0;
+let crossDismissed: string | null = null;
+let switchOffer: { id: string; name: string } | null = null;
 let msgTimer = 0;
 let wakeLock: WakeLockSentinel | null = null;
 let droppingWake = false;
@@ -485,6 +493,53 @@ function jobOutlines(): XY[][] {
     );
   }
   return rings;
+}
+
+function resetCrossing(): void {
+  crossSeenInside = false;
+  crossStreakId = null;
+  crossStreak = 0;
+  crossDismissed = null;
+  switchOffer = null;
+}
+
+function collectFieldShapes(): LocateField[] {
+  const shapes: LocateField[] = [];
+  for (const f of state.fields) {
+    if (f.sim) continue;
+    const live = f.id === state.activeFieldId;
+    shapes.push({
+      id: f.id,
+      name: f.name,
+      farmId: f.farmId,
+      origin: f.origin ? { lng: f.origin.lng, lat: f.origin.lat } : null,
+      boundary: (live ? state.boundary : f.boundary).map((p) => ({ x: p.x, y: p.y })),
+      closed: live ? state.boundaryClosed : f.boundaryClosed,
+    });
+  }
+  return shapes;
+}
+
+function noteFieldCrossing(): void {
+  if (state.source !== "gps" || !state.running || state.trackMode !== "progress") return;
+  if (!(state.accuracyM <= GOOD_ACCURACY_M)) return;
+  const host = activeField();
+  if (!host?.origin || host.sim || !state.activeFieldId) return;
+  const next = advanceCrossing({
+    activeId: state.activeFieldId,
+    point: fromLocal(host.origin, state.x, state.y),
+    fields: collectFieldShapes(),
+    seenInsideActive: crossSeenInside,
+    streakId: crossStreakId,
+    streak: crossStreak,
+    dismissedId: crossDismissed,
+  });
+  crossSeenInside = next.seenInsideActive;
+  crossStreakId = next.streakId;
+  crossStreak = next.streak;
+  crossDismissed = next.dismissedId;
+  if (next.backInside) switchOffer = null;
+  else if (next.raise) switchOffer = next.raise;
 }
 
 function fieldContaining(ll: LngLat): FieldRec | null {
@@ -693,6 +748,7 @@ function buildSnap(): Snap {
     fieldLeftSec,
     hereName: inside?.name ?? null,
     hereLeftSec: hereLeft == null ? null : secondsFor(hereLeft, shown.pace),
+    switchOffer: switchOffer ? { id: switchOffer.id, name: switchOffer.name } : null,
     paceMps: shown.pace,
     rings,
     farms: state.farms.map((farm) => ({ id: farm.id, name: farm.name })),
@@ -1148,6 +1204,7 @@ function onPose(
   } else if (canPaint) paintTo(imp);
   else state.lastPaint = { ...imp };
   if (state.source === "gps") state.gpsReady = true;
+  noteFieldCrossing();
   schedulePersist();
   emitSoon();
 }
@@ -1173,6 +1230,7 @@ function stopLoops(): void {
   if (clockTimer) clearInterval(clockTimer);
   clockTimer = 0;
   stopGps();
+  resetCrossing();
   void releaseWake();
 }
 
@@ -1764,6 +1822,33 @@ export const engine = {
     say("Practice field. Line up, tap Set A, drive straight, tap Set B.");
     persist();
   },
+  /** Outlines and pins for every saved field, including farms that are not on screen. */
+  fieldShapes(): LocateField[] {
+    return collectFieldShapes();
+  },
+  /**
+   * Start GPS on a field the farmer or the locator chose.
+   * Moves the cab onto that field's farm. Does nothing when the id is unknown.
+   */
+  beginLoggedField(id: string): boolean {
+    const f = state.fields.find((x) => x.id === id && !x.sim);
+    if (!f) return false;
+    if (f.farmId && f.farmId !== state.activeFarmId) state.activeFarmId = f.farmId;
+    this.startGps(f.id);
+    return state.activeFieldId === f.id;
+  },
+  acceptFieldSwitch(): void {
+    const offer = switchOffer;
+    if (!offer) return;
+    switchOffer = null;
+    this.beginLoggedField(offer.id);
+  },
+  stayOnField(): void {
+    if (switchOffer) crossDismissed = switchOffer.id;
+    switchOffer = null;
+    crossStreak = 0;
+    emitNow();
+  },
   /** GPS progress at the phone, not filed on a farm. */
   startHere(): void {
     if (state.running && state.source === "gps") return;
@@ -1810,6 +1895,7 @@ export const engine = {
 
     const watchAlive = state.running && state.source === "gps" && watchId !== 0;
     if (!watchAlive) stopLoops();
+    resetCrossing();
 
     if (!state.jobIds.includes(f.id)) state.jobIds.push(f.id);
     loadField(f);
@@ -1834,10 +1920,10 @@ export const engine = {
     else reuseLastFix();
     const continuing = f.acresM2 > 1 || f.coveredB64.length > 0 || f.path.some((stroke) => stroke.length > 0);
     say(
-      continuing
-        ? "Continuing " + f.name + ". Coverage is still on the map."
-        : state.trackMode === "progress"
-          ? "Starting " + f.name + ". The field stays on the map."
+      state.trackMode === "progress"
+        ? "Logging: " + f.name
+        : continuing
+          ? "Continuing " + f.name + ". Coverage is still on the map."
           : f.ab
             ? "Starting " + f.name + ". Guidance restored."
             : "Starting " + f.name + ". Tap Set A when you are lined up.",
