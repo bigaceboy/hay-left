@@ -11,12 +11,12 @@ import {
 } from "lucide-react";
 import { GuidanceMap } from "@/components/guidance-map";
 import { JobToggles } from "@/components/job-toggles";
-import { FarmBar } from "@/components/farm-bar";
+import { FarmBar, NewFarmSheet } from "@/components/farm-bar";
 import { CabMediaLayer, CabMediaProvider, ListenButton } from "@/components/cab-media";
 import { FieldPlan } from "@/components/field-plan";
 import { MachinePicker } from "@/components/machine-picker";
 import { engine, type Job, type SessionRec, type Snap } from "@/lib/engine";
-import { GOOD_ACCURACY_M, locateField, type LocateDecision } from "@/lib/field-locate";
+import { GOOD_ACCURACY_M, locateField, namedFieldCheck, type LocateDecision } from "@/lib/field-locate";
 import { compareFieldOrder } from "@/lib/field-work";
 import { formatWidth, jobNoun, machineById } from "@/lib/equipment";
 import { M_PER_FT, areaOf, lengthOf, mpsToKmh, mpsToMph, type Units } from "@/lib/geo";
@@ -38,7 +38,7 @@ function jobMeta(job: Job): (typeof JOBS)[number] {
 
 const PRESETS = [5, 6, 7, 9, 10, 12, 15];
 
-type View = "home" | "work" | "fields" | "history" | "recap" | "plan" | "pick" | "locate";
+type View = "home" | "work" | "fields" | "history" | "recap" | "plan" | "pick" | "locate" | "check";
 
 function useSnap(): Snap {
   return useSyncExternalStore(engine.subscribe, engine.snap, engine.snap);
@@ -174,7 +174,9 @@ export function HaylineApp() {
   const snap = useSnap();
   const [view, setView] = useState<View>("home");
   const [planFrom, setPlanFrom] = useState<"home" | "pick">("home");
+  const [planFollow, setPlanFollow] = useState(false);
   const [planTitle, setPlanTitle] = useState("Outline fields");
+  const [checkId, setCheckId] = useState<string | null>(null);
   const [rig, setRig] = useState(false);
   const [recap, setRecap] = useState<SessionRec | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; body: string; go: () => void } | null>(null);
@@ -228,14 +230,19 @@ export function HaylineApp() {
             openWork();
           }}
           onOpenField={(id, sim) => {
-            if (sim) engine.startPractice();
-            else engine.startGps(id);
-            openWork();
+            if (sim) {
+              engine.startPractice();
+              openWork();
+              return;
+            }
+            setCheckId(id);
+            setView("check");
           }}
           onFields={() => setView("fields")}
           onPlan={() => {
             setPlanTitle("Outline fields");
             setPlanFrom("home");
+            setPlanFollow(false);
             setView("plan");
           }}
           onView={() => {
@@ -256,6 +263,20 @@ export function HaylineApp() {
           snap={snap}
           onCancel={() => setView("home")}
           onLogged={openWork}
+        />
+      )}
+      {view === "check" && checkId && (
+        <FieldTapCheck
+          fieldId={checkId}
+          snap={snap}
+          onLogged={openWork}
+          onCancel={() => setView("home")}
+          onNewField={() => {
+            setPlanTitle("Outline fields");
+            setPlanFrom("home");
+            setPlanFollow(true);
+            setView("plan");
+          }}
         />
       )}
       {view === "work" && (
@@ -293,6 +314,7 @@ export function HaylineApp() {
           onOutline={() => {
             setPlanTitle("Outline fields");
             setPlanFrom("pick");
+            setPlanFollow(false);
             setView("plan");
           }}
         />
@@ -302,9 +324,13 @@ export function HaylineApp() {
           snap={snap}
           onBack={() => setView("home")}
           onOpen={(id, sim) => {
-            if (sim) engine.startPractice();
-            else engine.startGps(id);
-            openWork();
+            if (sim) {
+              engine.startPractice();
+              openWork();
+              return;
+            }
+            setCheckId(id);
+            setView("check");
           }}
           onDelete={(id, name) =>
             setConfirm({
@@ -320,6 +346,7 @@ export function HaylineApp() {
         <FieldPlan
           snap={snap}
           title={planTitle}
+          followStart={planFollow}
           onBack={() => setView(planFrom === "pick" ? "pick" : "home")}
           onCut={
             planFrom === "pick"
@@ -831,6 +858,172 @@ function WorkRename({ fieldId, fieldName }: { fieldId: string | null; fieldName:
       <span className="min-w-0 truncate font-semibold">{fieldName ?? "Field"}</span>
       <span className="shrink-0 text-sm font-semibold text-amber">Rename</span>
     </button>
+  );
+}
+
+function FieldTapCheck({
+  fieldId,
+  snap,
+  onLogged,
+  onCancel,
+  onNewField,
+}: {
+  fieldId: string;
+  snap: Snap;
+  onLogged: () => void;
+  onCancel: () => void;
+  onNewField: () => void;
+}) {
+  const field = snap.fields.find((item) => item.id === fieldId);
+  const name = field?.name ?? "This field";
+  const [phase, setPhase] = useState<"wait" | "ask">("wait");
+  const [accuracy, setAccuracy] = useState<number | null>(null);
+  const [meters, setMeters] = useState<number | null>(null);
+  const [insideId, setInsideId] = useState<string | null>(null);
+  const [newFarm, setNewFarm] = useState(false);
+  const onLoggedRef = useRef(onLogged);
+  onLoggedRef.current = onLogged;
+
+  useEffect(() => {
+    let cancelled = false;
+    let watch: number | null = null;
+    let timer = 0;
+    let latest: { lng: number; lat: number; accuracy: number } | null = null;
+
+    const stop = () => {
+      cancelled = true;
+      if (watch != null && typeof navigator !== "undefined" && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watch);
+      }
+      window.clearTimeout(timer);
+    };
+
+    const decide = (force: boolean) => {
+      if (cancelled) return;
+      const list = engine.fieldShapes();
+      const target = list.find((item) => item.id === fieldId);
+      if (!target) {
+        stop();
+        setPhase("ask");
+        return;
+      }
+      const result = namedFieldCheck(
+        latest ? { lng: latest.lng, lat: latest.lat } : null,
+        latest ? latest.accuracy : null,
+        target,
+        list,
+      );
+      if (result.action === "log" && engine.beginLoggedField(fieldId)) {
+        stop();
+        onLoggedRef.current();
+        return;
+      }
+      if (result.action === "wait" && !force) {
+        setMeters(result.meters);
+        return;
+      }
+      stop();
+      setMeters(result.action === "log" ? null : result.meters);
+      setInsideId(result.action === "mismatch" ? result.insideId : null);
+      setPhase("ask");
+    };
+
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      decide(true);
+      return;
+    }
+    timer = window.setTimeout(() => decide(true), 12000);
+    watch = navigator.geolocation.watchPosition(
+      (pos) => {
+        latest = {
+          lng: pos.coords.longitude,
+          lat: pos.coords.latitude,
+          accuracy: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : 9999,
+        };
+        if (!cancelled) setAccuracy(latest.accuracy);
+        decide(false);
+      },
+      (err) => {
+        if (err.code === 1) decide(true);
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
+    );
+    return () => stop();
+  }, [fieldId]);
+
+  const other = insideId ? snap.fields.find((item) => item.id === insideId) : undefined;
+  const away =
+    meters != null
+      ? "You are about " + lenText(meters, snap.units) + " from " + name + "."
+      : "GPS could not confirm you are in " + name + ".";
+
+  if (newFarm) return <NewFarmSheet onClose={onCancel} />;
+
+  if (phase === "wait") {
+    return (
+      <main className="mx-auto flex min-h-dvh w-full max-w-lg flex-col px-4 pt-6 safe-b">
+        <h1 className="text-3xl font-semibold tracking-tight">{"Checking " + name}</h1>
+        <p className="mt-2 text-sm text-muted">
+          Logging stays off until GPS shows you are inside this field.
+        </p>
+        <p className="num mt-8 text-5xl">{accuracy == null ? "—" : Math.round(accuracy) + " m"}</p>
+        <p className="mt-1 text-sm text-muted">Accuracy. A tight fix confirms the field.</p>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="mt-auto mb-4 flex h-14 items-center justify-center rounded-xl border border-line bg-surface text-base font-semibold"
+        >
+          Cancel
+        </button>
+      </main>
+    );
+  }
+
+  return (
+    <main className="mx-auto flex min-h-dvh w-full max-w-lg flex-col px-4 pt-6 safe-b">
+      <h1 className="text-3xl font-semibold tracking-tight">{"Not in " + name}</h1>
+      <p className="mt-2 text-sm text-muted">
+        {other ? "GPS is inside " + other.name + ". " : ""}
+        {away + " Nothing is logged on " + name + "."}
+      </p>
+      <div className="mt-6 grid gap-2">
+        {other && (
+          <button
+            type="button"
+            onClick={() => {
+              if (engine.beginLoggedField(other.id)) onLogged();
+            }}
+            className="flex h-14 items-center justify-center rounded-xl bg-green text-base font-semibold text-green-ink"
+          >
+            {"Log " + other.name}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onNewField}
+          className="flex h-14 items-center justify-center rounded-xl border border-line bg-surface text-base font-semibold"
+        >
+          New field
+        </button>
+        <button
+          type="button"
+          onClick={() => setNewFarm(true)}
+          className="flex h-14 items-center justify-center rounded-xl border border-line bg-surface text-base font-semibold"
+        >
+          New farm
+        </button>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="flex h-14 items-center justify-center rounded-xl border border-line bg-surface-2 text-base font-semibold"
+        >
+          Cancel
+        </button>
+      </div>
+      <p className="mt-4 text-sm text-muted">
+        New field outlines where you are. New farm adds a farm. Cancel leaves tracking off.
+      </p>
+    </main>
   );
 }
 

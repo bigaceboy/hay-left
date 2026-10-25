@@ -6,6 +6,7 @@ import {
   CROSS_FIXES,
   advanceCrossing,
   locateField,
+  namedFieldCheck,
   type LocateField,
 } from "./field-locate.ts";
 
@@ -168,5 +169,37 @@ describe("advanceCrossing", () => {
     const back = advanceCrossing({ ...base, ...held, point: insideX });
     assert.equal(back.dismissedId, null);
     assert.equal(back.backInside, true);
+  });
+});
+
+describe("namedFieldCheck", () => {
+  const house = fromLocal(origin, -8000, 0);
+
+  it("logs when a tight fix is inside the named field", () => {
+    assert.equal(namedFieldCheck(insideX, 8, fieldX, [fieldY]).action, "log");
+  });
+
+  it("refuses a tight fix that is miles from the named field", () => {
+    const decision = namedFieldCheck(house, 12, fieldX, [fieldY]);
+    assert.equal(decision.action, "mismatch");
+    if (decision.action !== "mismatch") return;
+    assert.ok((decision.meters ?? 0) > 1000);
+    assert.equal(decision.insideId, null);
+  });
+
+  it("names the other field when the fix is inside that one", () => {
+    const decision = namedFieldCheck(fromLocal(origin, 550, 50), 8, fieldX, [fieldY]);
+    assert.equal(decision.action, "mismatch");
+    if (decision.action !== "mismatch") return;
+    assert.equal(decision.insideId, "y");
+  });
+
+  it("waits when the fix is close but not tight enough to be sure", () => {
+    const decision = namedFieldCheck(outside, 80, fieldX);
+    assert.equal(decision.action, "wait");
+  });
+
+  it("waits until there is a fix", () => {
+    assert.equal(namedFieldCheck(null, null, fieldX).action, "wait");
   });
 });

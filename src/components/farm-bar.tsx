@@ -179,7 +179,7 @@ export function FarmBar({
   );
 }
 
-function NewFarmSheet({ onClose }: { onClose: () => void }) {
+export function NewFarmSheet({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState("");
   const [place, setPlace] = useState("");
   const [hit, setHit] = useState<PlaceHit | null>(null);

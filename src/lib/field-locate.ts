@@ -132,6 +132,66 @@ export function locateField(point: LngLat | null, accuracyM: number | null, fiel
   return { action: "ask", reason: "outside", highlightId, ranked };
 }
 
+export type NamedFieldCheck =
+  | { action: "log" }
+  | { action: "wait"; meters: number | null }
+  | { action: "mismatch"; meters: number | null; insideId: string | null };
+
+/** Extra meters past the accuracy circle before a fix counts as outside the named field. */
+const CLEAR_GAP_M = 20;
+
+function accuracyOf(accuracyM: number | null): number | null {
+  if (accuracyM == null || !Number.isFinite(accuracyM) || accuracyM < 0) return null;
+  return accuracyM;
+}
+
+function insideNamed(point: LngLat, accuracyM: number | null, field: LocateField): boolean {
+  if (!field.origin || accuracyM == null) return false;
+  const hit = measureField(point, field);
+  if (isCenterOnly(field)) return accuracyM <= GOOD_ACCURACY_M && hit.meters <= CENTER_REACH_M;
+  if (!hit.inside) return false;
+  if (accuracyM <= GOOD_ACCURACY_M) return true;
+  return hit.depthM >= accuracyM;
+}
+
+function outsideNamed(point: LngLat, accuracyM: number | null, field: LocateField): boolean {
+  if (!field.origin) return true;
+  const hit = measureField(point, field);
+  const slop = (accuracyM ?? 200) + (isCenterOnly(field) ? CENTER_REACH_M : CLEAR_GAP_M);
+  if (isCenterOnly(field)) return hit.meters > slop;
+  if (hit.inside) return false;
+  if (!Number.isFinite(hit.meters)) return true;
+  return hit.meters > slop;
+}
+
+/**
+ * A named field is logged only when this fix is inside it.
+ * A fix that is clearly somewhere else is a mismatch, so the track is not written there.
+ */
+export function namedFieldCheck(
+  point: LngLat | null,
+  accuracyM: number | null,
+  target: LocateField,
+  others: LocateField[] = [],
+): NamedFieldCheck {
+  const usable = point && Number.isFinite(point.lng) && Number.isFinite(point.lat) ? point : null;
+  if (!usable) return { action: "wait", meters: null };
+  const accuracy = accuracyOf(accuracyM);
+  const hit = measureField(usable, target);
+  const meters = Number.isFinite(hit.meters) ? hit.meters : null;
+  if (insideNamed(usable, accuracy, target)) return { action: "log" };
+  if (!outsideNamed(usable, accuracy, target)) return { action: "wait", meters };
+  let insideId: string | null = null;
+  for (const field of others) {
+    if (field.id === target.id) continue;
+    if (insideNamed(usable, accuracy, field)) {
+      insideId = field.id;
+      break;
+    }
+  }
+  return { action: "mismatch", meters, insideId };
+}
+
 export function advanceCrossing(input: {
   activeId: string;
   point: LngLat;

@@ -190,11 +190,14 @@ export function FieldPlan({
   onBack,
   onCut,
   title = "Outline fields",
+  followStart = false,
 }: {
   snap: Snap;
   onBack: () => void;
   onCut?: (id: string) => void;
   title?: string;
+  /** Open on the phone's GPS instead of the saved farm, for outlining a new place. */
+  followStart?: boolean;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -204,7 +207,7 @@ export function FieldPlan({
   const zoomRef = useRef(openingFrame?.zoom ?? (snap.farmCenter ? snap.farmZoom : 16));
   const cornersRef = useRef<LngLat[]>([]);
   const ringsRef = useRef<PlanRing[]>(snap.rings);
-  const followRef = useRef(openingFrame == null);
+  const followRef = useRef(followStart || openingFrame == null);
   const gotFix = useRef(false);
   const meRef = useRef<LngLat | null>(null);
   const takeFix = useRef<(pos: GeolocationPosition) => void>(() => {});
@@ -214,8 +217,8 @@ export function FieldPlan({
   const seenFarm = useRef(snap.activeFarmId);
   const [corners, setCorners] = useState<LngLat[]>([]);
   const [name, setName] = useState("");
-  const [note, setNote] = useState(farmNote(openingFrame));
-  const [pinned, setPinned] = useState(openingFrame && snap.activeFarmId ? snap.activeFarmId : "");
+  const [note, setNote] = useState(followStart ? "Finding you…" : farmNote(openingFrame));
+  const [pinned, setPinned] = useState(followStart ? "" : openingFrame && snap.activeFarmId ? snap.activeFarmId : "");
   const [savedId, setSavedId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editRing, setEditRing] = useState<LngLat[] | null>(null);
