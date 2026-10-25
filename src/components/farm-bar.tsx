@@ -9,6 +9,7 @@ export function FarmBar({
   compact = false,
   onPick,
   onView,
+  onShowFarm,
   onHere,
   hereLabel,
   selectedId,
@@ -20,6 +21,8 @@ export function FarmBar({
   onPick?: (id: string) => void;
   /** Opens the farm map without leaving the name row. */
   onView?: () => void;
+  /** Frames the saved farm without changing the saved view. Used on Outline after Find me. */
+  onShowFarm?: () => void;
   /** Starts GPS progress here, without filing the run on a farm. */
   onHere?: () => void;
   /** Extra first row, used by Outline so the map can follow GPS until a farm is picked. */
@@ -65,6 +68,15 @@ export function FarmBar({
         >
           New farm
         </button>
+        {onShowFarm && (
+          <button
+            type="button"
+            onClick={onShowFarm}
+            className="h-12 shrink-0 rounded-xl border border-line bg-surface px-2.5 text-sm font-semibold"
+          >
+            Show farm
+          </button>
+        )}
       </div>
       {gps && <p className="mt-2 text-sm text-muted">End the GPS run before switching farms.</p>}
       {!compact && (

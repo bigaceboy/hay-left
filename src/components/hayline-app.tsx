@@ -10,12 +10,14 @@ import {
   Settings,
 } from "lucide-react";
 import { GuidanceMap } from "@/components/guidance-map";
+import { JobToggles } from "@/components/job-toggles";
 import { FarmBar } from "@/components/farm-bar";
 import { CabMediaLayer, CabMediaProvider, ListenButton } from "@/components/cab-media";
 import { FieldPlan } from "@/components/field-plan";
 import { MachinePicker } from "@/components/machine-picker";
 import { engine, type Job, type SessionRec, type Snap } from "@/lib/engine";
 import { GOOD_ACCURACY_M, locateField, type LocateDecision } from "@/lib/field-locate";
+import { compareFieldOrder } from "@/lib/field-work";
 import { formatWidth, jobNoun, machineById } from "@/lib/equipment";
 import { M_PER_FT, areaOf, lengthOf, mpsToKmh, mpsToMph, type Units } from "@/lib/geo";
 
@@ -118,7 +120,7 @@ function sessionSpeed(row: SessionRec, units: Units): string {
 
 function fieldWorkLine(snap: Snap, fieldId: string, sim: boolean): string {
   if (sim) return "";
-  const rows = snap.sessions.filter((row) => row.fieldId === fieldId);
+  const rows = snap.sessions.filter((row) => row.fieldId === fieldId && row.job === snap.job);
   const live = Boolean(snap.running && snap.fieldId === fieldId && snap.elapsedSec > 0);
   const savedSec = rows.reduce((sum, row) => sum + (Number.isFinite(row.seconds) ? row.seconds : 0), 0);
   const phone = blendedSpeed(rows, "gps");
@@ -360,7 +362,7 @@ export function HaylineApp() {
           onClear={() =>
             setConfirm({
               title: "Clear this cutting?",
-              body: "Coverage comes off the map. The field outline and AB line stay, ready for the next mowing.",
+              body: "Coverage for this activity comes off the map. The outline and the other activities stay.",
               go: () => engine.newCutting(),
             })
           }
@@ -418,7 +420,7 @@ function WakeNotice({ wake }: { wake: Snap["wake"] }) {
 }
 
 function fieldNumbers(fields: Snap["fields"]): Map<string, number> {
-  const real = fields.filter((f) => !f.sim).sort((a, b) => a.created - b.created || a.name.localeCompare(b.name));
+  const real = fields.filter((f) => !f.sim).sort(compareFieldOrder);
   const map = new Map<string, number>();
   real.forEach((f, i) => map.set(f.id, i + 1));
   return map;
@@ -432,6 +434,239 @@ function FieldBadge({ n }: { n: number }) {
   );
 }
 
+function StatusSheet({
+  field,
+  onClose,
+  onBegin,
+}: {
+  field: Snap["fields"][number];
+  onClose: () => void;
+  onBegin: () => void;
+}) {
+  const snap = useSnap();
+  const live = snap.fields.find((item) => item.id === field.id) ?? field;
+  const activity = jobMeta(snap.job);
+  const [armClear, setArmClear] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const going = snap.running && snap.fieldId === live.id;
+  return (
+    <div className="fixed inset-0 z-40 overflow-auto bg-bg safe-b">
+      <div className="mx-auto w-full max-w-lg px-4 pt-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="truncate text-xl font-semibold">{live.name}</h2>
+            <p className="text-sm text-muted">
+              {activity.label}
+              {live.done ? " · complete" : ""}
+              {going ? " · GPS is running" : ""}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-12 shrink-0 rounded-xl border border-line bg-surface px-4 text-sm font-semibold"
+          >
+            Close
+          </button>
+        </div>
+        {note && <p className="mt-3 text-sm font-semibold text-amber">{note}</p>}
+        {live.sim ? (
+          <button
+            type="button"
+            onClick={() => {
+              onBegin();
+              onClose();
+            }}
+            className="mt-4 flex h-12 w-full items-center justify-center rounded-xl bg-green text-base font-semibold text-green-ink"
+          >
+            Begin
+          </button>
+        ) : armClear ? (
+          <div className="mt-4 grid gap-2">
+            <p className="text-sm text-muted">
+              {"This clears the " +
+                activity.label +
+                " GPS track on " +
+                live.name +
+                ". The outline stays, and other activities stay."}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                const ok = engine.clearFieldActivity(live.id);
+                if (!ok) setNote("End the GPS run first.");
+                else onClose();
+              }}
+              className="flex h-12 items-center justify-center rounded-xl border border-line bg-surface-2 text-base font-semibold text-steer"
+            >
+              {"Clear " + activity.label}
+            </button>
+            <button
+              type="button"
+              onClick={() => setArmClear(false)}
+              className="flex h-12 items-center justify-center rounded-xl border border-line text-base font-semibold"
+            >
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <div className="mt-4 grid gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (going) {
+                  setNote("End the GPS run first.");
+                  return;
+                }
+                const ok = engine.completeField(live.id);
+                if (!ok) setNote("End the GPS run first.");
+                else onClose();
+              }}
+              className="flex h-12 items-center justify-center rounded-xl bg-green text-base font-semibold text-green-ink"
+            >
+              Complete
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (going) {
+                  setArmClear(false);
+                  setNote("End the GPS run first.");
+                  return;
+                }
+                setNote(null);
+                setArmClear(true);
+              }}
+              className="flex h-12 items-center justify-center rounded-xl border border-line bg-surface text-base font-semibold"
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onBegin();
+                onClose();
+              }}
+              className="flex h-12 items-center justify-center rounded-xl border border-line bg-surface-2 text-base font-semibold"
+            >
+              {live.acresM2 > 1 ? "Continue" : "Begin"}
+            </button>
+          </div>
+        )}
+        {!live.sim && (
+          <div className="mt-5">
+            <p className="text-sm font-semibold text-muted">Jobs for this field</p>
+            <p className="mt-1 text-sm text-muted">Turn on each activity this field belongs to.</p>
+            <div className="mt-2">
+              <JobToggles fieldId={live.id} jobs={live.jobs} />
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ReorderSheet({
+  fields,
+  onClose,
+}: {
+  fields: { id: string; name: string }[];
+  onClose: () => void;
+}) {
+  const [order, setOrder] = useState(fields.map((field) => field.id));
+  const dragId = useRef<string | null>(null);
+  const names = new Map(fields.map((field) => [field.id, field.name]));
+
+  const moveBefore = (from: string, to: string) => {
+    if (from === to) return;
+    setOrder((prev) => {
+      const next = prev.filter((id) => id !== from);
+      const index = next.indexOf(to);
+      if (index < 0) return prev;
+      next.splice(index, 0, from);
+      return next;
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 overflow-auto bg-bg safe-b">
+      <div className="mx-auto w-full max-w-lg px-4 pt-4 pb-8">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-xl font-semibold">Reorder fields</h2>
+            <p className="text-sm text-muted">Drag a field by its handle. The numbers follow this list.</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-12 shrink-0 rounded-xl border border-line bg-surface px-4 text-sm font-semibold"
+          >
+            Cancel
+          </button>
+        </div>
+        <ul className="mt-4 grid gap-2">
+          {order.map((id, index) => (
+            <li
+              key={id}
+              data-field-id={id}
+              className="flex items-center gap-2 rounded-xl border border-line bg-surface px-2 py-2"
+            >
+              <button
+                type="button"
+                aria-label={"Drag " + (names.get(id) ?? "field")}
+                className="flex h-11 w-11 shrink-0 touch-none items-center justify-center rounded-lg border border-line bg-surface-2 text-xs font-semibold"
+                onPointerDown={(e) => {
+                  dragId.current = id;
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  if (dragId.current !== id) return;
+                  const rows = document.querySelectorAll("[data-field-id]");
+                  let to: string | null = null;
+                  let best = Number.POSITIVE_INFINITY;
+                  rows.forEach((row) => {
+                    const rect = row.getBoundingClientRect();
+                    const mid = rect.top + rect.height / 2;
+                    const dist = Math.abs(e.clientY - mid);
+                    if (dist < best) {
+                      best = dist;
+                      to = row.getAttribute("data-field-id");
+                    }
+                  });
+                  if (to) moveBefore(id, to);
+                }}
+                onPointerUp={() => {
+                  dragId.current = null;
+                }}
+                onPointerCancel={() => {
+                  dragId.current = null;
+                }}
+              >
+                Drag
+              </button>
+              <span className="inline-flex h-7 min-w-7 items-center justify-center rounded-full bg-amber px-1.5 text-sm font-semibold text-amber-ink">
+                {index + 1}
+              </span>
+              <span className="min-w-0 truncate font-semibold">{names.get(id) ?? "Field"}</span>
+            </li>
+          ))}
+        </ul>
+        <button
+          type="button"
+          onClick={() => {
+            engine.reorderFields(order);
+            onClose();
+          }}
+          className="mt-4 flex h-14 w-full items-center justify-center rounded-xl bg-green text-base font-semibold text-green-ink"
+        >
+          Save order
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function NamedFieldButton({
   id,
   name,
@@ -440,6 +675,9 @@ function NamedFieldButton({
   action,
   number,
   onOpen,
+  tools,
+  field,
+  onBegin,
 }: {
   id: string;
   name: string;
@@ -448,9 +686,13 @@ function NamedFieldButton({
   action: string;
   number?: number;
   onOpen: () => void;
+  tools?: boolean;
+  field?: Snap["fields"][number];
+  onBegin?: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
+  const [statusOpen, setStatusOpen] = useState(false);
   if (editing) {
     return (
       <li>
@@ -502,16 +744,41 @@ function NamedFieldButton({
         </span>
         <span className="shrink-0 text-sm font-semibold text-amber">{action}</span>
       </button>
-      <button
-        type="button"
-        onClick={() => {
-          setDraft(name);
-          setEditing(true);
-        }}
-        className="flex h-12 w-full items-center justify-center rounded-xl border border-line bg-surface-2 text-sm font-semibold"
-      >
-        Rename
-      </button>
+      {tools && field && onBegin ? (
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setDraft(name);
+              setEditing(true);
+            }}
+            className="flex h-9 items-center justify-center rounded-lg border border-line bg-surface-2 text-xs font-semibold"
+          >
+            Rename
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusOpen(true)}
+            className="flex h-9 items-center justify-center rounded-lg border border-line bg-surface-2 text-xs font-semibold"
+          >
+            Status
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={() => {
+            setDraft(name);
+            setEditing(true);
+          }}
+          className="flex h-12 w-full items-center justify-center rounded-xl border border-line bg-surface-2 text-sm font-semibold"
+        >
+          Rename
+        </button>
+      )}
+      {statusOpen && field && onBegin && (
+        <StatusSheet field={field} onClose={() => setStatusOpen(false)} onBegin={onBegin} />
+      )}
     </li>
   );
 }
@@ -766,6 +1033,7 @@ function Home({
 }) {
   const [machinesOpen, setMachinesOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
+  const [reorderOpen, setReorderOpen] = useState(false);
   const activity = jobMeta(snap.job);
   const widthShown = snap.units === "us" ? snap.widthFt : snap.widthFt * M_PER_FT;
   const widthUnit = snap.units === "us" ? "ft" : "m";
@@ -773,9 +1041,8 @@ function Home({
   const chosenHere = chosen ? chosen.jobs.includes(snap.job) : false;
   const adjusted = chosen ? Math.abs(snap.widthFt - chosen.widthFt) > 0.05 : false;
   const numbers = fieldNumbers(snap.fields);
-  const listed = [...snap.fields].sort(
-    (a, b) => Number(b.inJob) - Number(a.inJob) || (numbers.get(a.id) ?? 99) - (numbers.get(b.id) ?? 99),
-  );
+  const listed = [...snap.fields].sort(compareFieldOrder);
+  const reorderable = listed.filter((field) => !field.sim);
   const progress = snap.trackMode !== "guide";
   const modeName = progress ? "GPS Progress" : "GPS Guide";
   const gpsRunning = snap.running && snap.source === "gps";
@@ -980,9 +1247,16 @@ function Home({
           <h2 className="text-sm font-semibold">
             {snap.activeFarmName ? "Fields · " + snap.activeFarmName : "Fields"}
           </h2>
-          <button type="button" onClick={onFields} className="text-sm font-semibold text-amber">
-            All fields
-          </button>
+          <div className="flex items-center gap-3">
+            {reorderable.length > 1 && (
+              <button type="button" onClick={() => setReorderOpen(true)} className="text-sm font-semibold text-amber">
+                Reorder
+              </button>
+            )}
+            <button type="button" onClick={onFields} className="text-sm font-semibold text-amber">
+              All fields
+            </button>
+          </div>
         </div>
         {listed.length === 0 ? (
           <p className="mt-2 rounded-xl border border-dashed border-line px-3 py-4 text-sm text-muted">
@@ -1002,12 +1276,16 @@ function Home({
                   areaUnit(snap.units) +
                   " covered" +
                   (f.boundaryM2 != null ? " · " + areaText(f.boundaryM2, snap.units) + " " + areaUnit(snap.units) + " field" : "") +
+                  (f.done ? " · " + activity.label + " complete" : "") +
                   (f.hasAb ? " · AB saved" : "") +
-                  (f.inJob ? " · In this job" : "")
+                  (f.inJob ? " · In " + activity.label : "")
                 }
                 stats={fieldWorkLine(snap, f.id, f.sim)}
                 action={f.sim ? "Practice" : f.acresM2 > 1 ? "Continue" : "Begin"}
                 onOpen={() => onOpenField(f.id, f.sim)}
+                tools
+                field={f}
+                onBegin={() => onOpenField(f.id, f.sim)}
               />
             ))}
           </ul>
@@ -1016,6 +1294,7 @@ function Home({
           <History className="size-4" />
           Session log
         </button>
+        <p className="mt-3 text-sm text-muted">The number is the list order. Reorder changes it.</p>
       </section>
 
       <p className="mt-6 text-sm text-muted">
@@ -1033,6 +1312,7 @@ function Home({
       />
     )}
     {machinesOpen && <MachinePicker snap={snap} onClose={() => setMachinesOpen(false)} />}
+    {reorderOpen && <ReorderSheet fields={reorderable} onClose={() => setReorderOpen(false)} />}
     </>
   );
 }
@@ -1480,12 +1760,7 @@ function FieldSwitch({
   onOutline: () => void;
 }) {
   const numbers = fieldNumbers(snap.fields);
-  const real = snap.fields.filter((f) => !f.sim);
-  const ordered = [
-    ...real.filter((f) => f.id === snap.fieldId),
-    ...real.filter((f) => f.inJob && f.id !== snap.fieldId),
-    ...real.filter((f) => !f.inJob && f.id !== snap.fieldId),
-  ];
+  const ordered = snap.fields.filter((f) => !f.sim).sort(compareFieldOrder);
   return (
     <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto safe-b">
       <SheetHeader title="Switch field" onBack={onBack} />
@@ -1518,7 +1793,8 @@ function FieldSwitch({
                   areaUnit(snap.units) +
                   " covered" +
                   (f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : "") +
-                  (here ? " · Paused" : f.inJob ? " · In this job" : "")
+                  (f.done ? " · " + jobMeta(snap.job).label + " complete" : "") +
+                  (here ? " · Paused" : f.inJob ? " · In " + jobMeta(snap.job).label : "")
                 }
                 stats={fieldWorkLine(snap, f.id, false)}
                 action={label}
@@ -1564,7 +1840,7 @@ function Fields({
     <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto safe-b">
       <SheetHeader title="Fields" onBack={onBack} />
       <p className="px-4 pb-3 text-sm text-muted">
-        Outline adds one field at a time. The number is the order you added them. Rename a field whenever you want.
+        Outline adds one field at a time. The number follows the list order. Reorder on the home screen changes it. Pick the activities each field belongs to.
         {snap.activeFarmName ? " Showing " + snap.activeFarmName + "." : ""}
       </p>
       <FarmBar snap={snap} className="px-4 pb-3" />
@@ -1603,6 +1879,7 @@ function Fields({
                         <p className="text-sm text-muted">
                           {areaText(f.acresM2, snap.units)} {areaUnit(snap.units)} covered
                           {f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : ""}
+                          {f.done ? " · " + jobMeta(snap.job).label + " complete" : ""}
                           {f.hasAb ? " · AB line saved" : ""}
                           {f.sim ? " · Practice" : ""}
                         </p>
@@ -1628,10 +1905,9 @@ function Fields({
                     </Action>
                   </div>
                   {!f.sim && (
-                    <div className="mt-2">
-                      <Action tone={f.inJob ? "green" : "ghost"} onClick={() => engine.toggleJobField(f.id)}>
-                        {f.inJob ? "In this job" : "Add to job"}
-                      </Action>
+                    <div className="mt-3">
+                      <p className="mb-2 text-sm text-muted">Jobs</p>
+                      <JobToggles fieldId={f.id} jobs={f.jobs} />
                     </div>
                   )}
                 </>

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, LocateFixed, Minus, Plus } from "lucide-react";
 import { FarmBar } from "@/components/farm-bar";
+import { JobToggles, jobLabel } from "@/components/job-toggles";
 import { engine, type PlanRing, type Snap } from "@/lib/engine";
 import { FIELD_COLORS } from "@/lib/farms";
 import { fromLocal, pointInPolygon, polygonArea, toLocal, type LngLat, type Units, type XY } from "@/lib/geo";
@@ -803,6 +804,20 @@ export function FieldPlan({
     commitRef.current();
   };
 
+  const showFarm = () => {
+    const next = engine.snap();
+    const frame = frameFarm(next.rings, next.farmCenter, next.farmZoom);
+    followRef.current = false;
+    setPinned(next.activeFarmId ?? "");
+    if (!frame) {
+      setNote("This farm has no saved view yet.");
+      return;
+    }
+    centerRef.current = frame.center;
+    zoomRef.current = frame.zoom;
+    setNote(farmNote(frame));
+  };
+
   const locate = () => {
     if (typeof navigator === "undefined" || !navigator.geolocation) {
       setNote("This phone has no GPS.");
@@ -813,7 +828,6 @@ export function FieldPlan({
     if (here) {
       centerRef.current = { lng: here.lng, lat: here.lat };
       zoomRef.current = 17;
-      engine.setFarmView(centerRef.current, 17);
       setNote("Centered on you. Tap the corners.");
     } else {
       setNote("Finding you…");
@@ -908,6 +922,7 @@ export function FieldPlan({
           compact
           hereLabel="Where I am"
           selectedId={pinned}
+          onShowFarm={showFarm}
           onPick={(id) => {
             setPinned(id);
             if (!id) {
@@ -939,49 +954,47 @@ export function FieldPlan({
           <p className="mt-2 text-sm text-muted">{"Outlines save on " + snap.activeFarmName + "."}</p>
         )}
       </header>
+      <form
+        className="mx-4 mb-2 flex gap-1.5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void searchPlace();
+        }}
+      >
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Address, town, or coordinates"
+          aria-label="Search the map"
+          className="h-10 min-w-0 flex-1 rounded-xl border border-line bg-surface px-3 text-base"
+        />
+        <button
+          type="submit"
+          disabled={searching || query.trim().length === 0}
+          className="h-10 shrink-0 rounded-xl border border-line bg-surface px-2.5 text-sm font-semibold disabled:opacity-40"
+        >
+          Search
+        </button>
+        <button
+          type="button"
+          aria-label="Download map as PNG"
+          onClick={() => download("png")}
+          className="h-10 shrink-0 rounded-xl border border-line bg-surface px-2.5 text-sm font-semibold"
+        >
+          PNG
+        </button>
+        <button
+          type="button"
+          aria-label="Download map as JPG"
+          onClick={() => download("jpeg")}
+          className="h-10 shrink-0 rounded-xl border border-line bg-surface px-2.5 text-sm font-semibold"
+        >
+          JPG
+        </button>
+      </form>
       <div ref={wrapRef} className="map-pinch relative min-h-0 flex-1 touch-none bg-map">
         <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
-        <form
-          className="absolute top-3 right-16 left-2 flex gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void searchPlace();
-          }}
-        >
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Address, town, or coordinates"
-            aria-label="Search the map"
-            className="h-11 min-w-0 flex-1 rounded-xl border border-line bg-bg/90 px-3 text-base"
-          />
-          <button
-            type="submit"
-            disabled={searching || query.trim().length === 0}
-            className="h-11 shrink-0 rounded-xl border border-line bg-bg/90 px-3 text-sm font-semibold disabled:opacity-40"
-          >
-            Search
-          </button>
-        </form>
         <p className="map-credit pointer-events-none absolute bottom-1 left-2">Imagery © Esri</p>
-        <div className="absolute right-2 bottom-2 flex gap-2">
-          <button
-            type="button"
-            aria-label="Download map as PNG"
-            onClick={() => download("png")}
-            className="h-10 rounded-full border border-line bg-bg/90 px-3 text-sm font-semibold"
-          >
-            PNG
-          </button>
-          <button
-            type="button"
-            aria-label="Download map as JPG"
-            onClick={() => download("jpeg")}
-            className="h-10 rounded-full border border-line bg-bg/90 px-3 text-sm font-semibold"
-          >
-            JPG
-          </button>
-        </div>
         <div className="absolute top-3 right-2 flex flex-col gap-2">
           <Round label="Zoom in" onClick={() => zoomBy(1)}>
             <Plus />
@@ -994,7 +1007,7 @@ export function FieldPlan({
           </Round>
         </div>
       </div>
-      <section className="max-h-[46%] overflow-auto border-t border-line bg-bg px-4 pt-3 safe-b">
+      <section className="max-h-[32%] overflow-auto border-t border-line bg-bg px-4 pt-3 safe-b">
         <div className="flex items-center justify-between gap-2">
           <p className="text-sm text-muted">
             {corners.length > 0
@@ -1004,7 +1017,7 @@ export function FieldPlan({
                 : "Tap a field, or start an outline"}
           </p>
           <p className="text-sm text-muted">
-            {jobRings.length} in this job
+            {jobRings.length + " in " + jobLabel(snap.job)}
             {snap.jobLeftSec != null ? " · " + leftLabel(snap.jobLeftSec) + " left" : ""}
           </p>
         </div>
@@ -1125,45 +1138,41 @@ export function FieldPlan({
           {snap.rings.length === 0 ? (
             <li className="text-sm text-muted">No outlined fields on this farm yet.</li>
           ) : (
-            snap.rings.map((r) => (
+            snap.rings.map((r) => {
+              const jobs = snap.fields.find((field) => field.id === r.id)?.jobs ?? [];
+              return (
               <li
                 key={r.id}
-                className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3 py-2"
+                className="rounded-xl border border-line bg-surface px-3 py-2"
                 style={{ borderColor: selectedId === r.id ? r.color : undefined }}
               >
-                <button type="button" onClick={() => focusRing(r)} className="min-w-0 flex-1 text-left">
-                  <p className="truncate font-semibold">
-                    <span className="mr-2 inline-block size-2.5 rounded-full align-middle" style={{ background: r.color }} />
-                    {r.name}
-                  </p>
-                  <p className="text-sm text-muted">
-                    {r.boundaryM2 != null ? areaLabel(r.boundaryM2, snap.units) : "No outline"}
-                    {r.inJob && r.leftSec != null ? " · " + leftLabel(r.leftSec) : ""}
-                  </p>
-                </button>
-                <div className="flex shrink-0 gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <button type="button" onClick={() => focusRing(r)} className="min-w-0 flex-1 text-left">
+                    <p className="truncate font-semibold">
+                      <span className="mr-2 inline-block size-2.5 rounded-full align-middle" style={{ background: r.color }} />
+                      {r.name}
+                    </p>
+                    <p className="text-sm text-muted">
+                      {r.boundaryM2 != null ? areaLabel(r.boundaryM2, snap.units) : "No outline"}
+                      {r.inJob && r.leftSec != null ? " · " + leftLabel(r.leftSec) : ""}
+                    </p>
+                  </button>
                   {onCut && (
                     <button
                       type="button"
                       onClick={() => onCut(r.id)}
-                      className="h-12 rounded-full bg-amber px-3 text-sm font-semibold text-amber-ink"
+                      className="h-10 shrink-0 rounded-full bg-amber px-3 text-sm font-semibold text-amber-ink"
                     >
                       {r.coveredM2 > 1 ? "Continue" : "Begin"}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => engine.toggleJobField(r.id)}
-                    className={
-                      "h-12 shrink-0 rounded-full px-3 text-sm font-semibold " +
-                      (r.inJob ? "bg-green text-green-ink" : "border border-line bg-surface-2")
-                    }
-                  >
-                    {r.inJob ? "In job" : "Add"}
-                  </button>
+                </div>
+                <div className="mt-2">
+                  <JobToggles fieldId={r.id} jobs={jobs} />
                 </div>
               </li>
-            ))
+              );
+            })
           )}
         </ul>
       </section>

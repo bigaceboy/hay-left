@@ -29,6 +29,19 @@ import {
 } from "@/lib/geo";
 import { advanceCrossing, GOOD_ACCURACY_M, type LocateField } from "@/lib/field-locate";
 import { FIELD_COLORS, fieldColor, isFieldColor, settleFarms, type FarmRec } from "@/lib/farms";
+import {
+  JOB_IDS,
+  blankWork,
+  cloneWorkMap,
+  compareFieldOrder,
+  fieldIdAtLngLat,
+  isJobId,
+  migrateFieldActivity,
+  slimWork,
+  type ActivityWork,
+  type JobId,
+  type WorkMap,
+} from "@/lib/field-work";
 import { classifyGpsJump, coarseGpsSample, staleGpsSample } from "@/lib/gps-jump";
 import {
   emptyPace,
@@ -40,11 +53,11 @@ import {
   type PaceTotals,
 } from "@/lib/gps-pace";
 
-export const JOB_IDS = ["mow", "rake", "ted", "bale", "plow", "till", "seed", "harvest"] as const;
-export type Job = (typeof JOB_IDS)[number];
+export { JOB_IDS };
+export type Job = JobId;
 
 export function isJob(value: unknown): value is Job {
-  return typeof value === "string" && (JOB_IDS as readonly string[]).includes(value);
+  return isJobId(value);
 }
 /** Guide is the lightbar. Progress tracks acres, time, and the route. */
 export type TrackMode = "guide" | "progress";
@@ -69,6 +82,12 @@ export type FieldRec = {
   coveredB64: string;
   acresM2: number;
   pose: XY & { heading: number } | null;
+  /** GPS track for each activity. The path above mirrors the activity that is selected. */
+  work?: WorkMap;
+  /** Activities this field is on. A field can be on mow and off rake. */
+  jobs?: Job[];
+  /** Position in the farm list. Missing until the list is reordered. */
+  order?: number;
 };
 
 export type SessionRec = {
@@ -151,6 +170,9 @@ export type Snap = {
     updated: number;
     hasAb: boolean;
     inJob: boolean;
+    jobs: Job[];
+    done: boolean;
+    order: number | null;
   }[];
   sessions: SessionRec[];
   seasonM2: number;
@@ -392,11 +414,19 @@ type FieldBackup = {
   boundary: XY[];
   boundaryClosed: boolean;
   pose: FieldRec["pose"];
+  work: WorkMap;
+  jobs: Job[];
 };
 /** State of each field at the moment this outing started, so Don't save can put it back. */
 let outingBackup = new Map<string, FieldBackup>();
 /** Fields created during this outing. Don't save removes them. */
 let outingNewIds = new Set<string>();
+/** Start with no field chosen: the first real fix inside an outline adopts that field. */
+let pickFieldOnFix = false;
+/** Field joined only because Start guessed it. A better fix can undo that join. */
+let provisionalJobField: string | null = null;
+/** Path length when this outing loaded its field. Growth means the route has started. */
+let adoptBaseline = 0;
 let heldCurrent: SessionRec | null = null;
 let heldVisits: SessionRec[] = [];
 
@@ -413,6 +443,8 @@ function snapshotField(f: FieldRec): void {
     boundary: f.boundary.map((p) => ({ x: p.x, y: p.y })),
     boundaryClosed: f.boundaryClosed,
     pose: f.pose ? { ...f.pose } : null,
+    work: cloneWorkMap(f.work),
+    jobs: jobsOf(f),
   });
 }
 
@@ -421,6 +453,114 @@ function clearOutingHold(): void {
   outingNewIds = new Set();
   heldCurrent = null;
   heldVisits = [];
+  pickFieldOnFix = false;
+  provisionalJobField = null;
+  adoptBaseline = 0;
+}
+
+function jobsOf(f: FieldRec): Job[] {
+  return (f.jobs ?? []).filter(isJob);
+}
+
+function ensureWork(f: FieldRec): WorkMap {
+  if (!f.work) f.work = {};
+  return f.work;
+}
+
+function workSlot(f: FieldRec, job: Job = state.job): ActivityWork | null {
+  return f.work?.[job] ?? null;
+}
+
+function mirrorJob(f: FieldRec): void {
+  const slot = workSlot(f);
+  f.path = slot ? clonePath(slot.path) : [];
+  f.coveredB64 = slot?.coveredB64 ?? "";
+  f.acresM2 = slot?.acresM2 ?? 0;
+}
+
+function saveLiveWork(f: FieldRec): void {
+  const work = ensureWork(f);
+  const prev = work[state.job];
+  const slot: ActivityWork = {
+    path: clonePath(state.path),
+    coveredB64: packCells(state.covered),
+    acresM2: cuttingM2(),
+    done: prev?.done === true,
+  };
+  work[state.job] = slot;
+  f.path = clonePath(slot.path);
+  f.coveredB64 = slot.coveredB64;
+  f.acresM2 = slot.acresM2;
+}
+
+function refreshJobIds(): void {
+  state.jobIds = state.fields.filter((f) => !f.sim && jobsOf(f).includes(state.job)).map((f) => f.id);
+}
+
+function joinCurrentJob(f: FieldRec): boolean {
+  if (f.sim) return false;
+  const jobs = jobsOf(f);
+  if (jobs.includes(state.job)) {
+    f.jobs = jobs;
+    refreshJobIds();
+    return false;
+  }
+  f.jobs = [...jobs, state.job];
+  refreshJobIds();
+  return true;
+}
+
+function leaveCurrentJob(id: string): void {
+  const f = state.fields.find((x) => x.id === id);
+  if (!f) return;
+  f.jobs = jobsOf(f).filter((job) => job !== state.job);
+  const backup = outingBackup.get(id);
+  if (backup) backup.jobs = backup.jobs.filter((job) => job !== state.job);
+  refreshJobIds();
+}
+
+function trackAcres(f: FieldRec): number {
+  if (f.sim || !f.work) return f.acresM2;
+  return f.work[state.job]?.acresM2 ?? 0;
+}
+
+function locatedFields() {
+  return state.fields.map((f) => ({
+    id: f.id,
+    sim: f.sim,
+    unassigned: f.unassigned,
+    farmId: f.farmId,
+    origin: f.origin,
+    boundary: f.id === state.activeFieldId ? state.boundary : f.boundary,
+    boundaryClosed: f.id === state.activeFieldId ? state.boundaryClosed : f.boundaryClosed,
+    jobs: jobsOf(f),
+  }));
+}
+
+function containingFieldId(lng: number, lat: number): string | null {
+  return fieldIdAtLngLat(locatedFields(), lng, lat, state.activeFarmId, state.job);
+}
+
+function freshLngLat(): { lng: number; lat: number } | null {
+  if (!lastLngLat || Date.now() - lastLngLat.at > 25000) return null;
+  return { lng: lastLngLat.lng, lat: lastLngLat.lat };
+}
+
+/** Drop a Start guess that never received a point, so the real field can take the outing. */
+function releaseUnusedStart(nextId: string): void {
+  const id = provisionalJobField;
+  provisionalJobField = null;
+  if (!id || id === nextId) return;
+  if (state.sessionNew !== 0 || pointCount() > adoptBaseline) return;
+  if (outingNewIds.has(id)) {
+    state.fields = state.fields.filter((x) => x.id !== id);
+    outingNewIds.delete(id);
+    outingBackup.delete(id);
+    if (state.activeFieldId === id) state.activeFieldId = null;
+    refreshJobIds();
+    return;
+  }
+  leaveCurrentJob(id);
 }
 
 function spacingM(): number {
@@ -462,7 +602,8 @@ function fieldAreaM2(f: FieldRec): number | null {
 }
 
 function fieldCoveredM2(f: FieldRec): number {
-  return f.id === state.activeFieldId ? cuttingM2() : f.acresM2;
+  if (f.id === state.activeFieldId) return cuttingM2();
+  return trackAcres(f);
 }
 
 function secondsFor(leftM2: number, paceMps: number): number | null {
@@ -649,8 +790,13 @@ function buildSnap(): Snap {
   let jobLeftSec = 0;
   let jobTimed = 0;
   let jobCount = 0;
-  for (const f of state.fields) {
-    if (!onThisFarm(f)) continue;
+  const outlined = state.fields.filter(onThisFarm).sort((a, b) =>
+    compareFieldOrder(
+      { sim: a.sim, order: a.order, created: a.created, name: a.name },
+      { sim: b.sim, order: b.order, created: b.created, name: b.name },
+    ),
+  );
+  for (const f of outlined) {
     const boundaryM2 = fieldAreaM2(f);
     const coveredM2 = fieldCoveredM2(f);
     const leftM2 = boundaryM2 == null ? 0 : Math.max(0, boundaryM2 - coveredM2);
@@ -733,12 +879,15 @@ function buildSnap(): Snap {
         sim: f.sim,
         farmId: f.farmId,
         color: f.color || FIELD_COLORS[0],
-        acresM2: f.id === state.activeFieldId ? cuttingM2() : f.acresM2,
+        acresM2: f.id === state.activeFieldId ? cuttingM2() : trackAcres(f),
         boundaryM2: fieldAreaM2(f),
         created: f.created,
         updated: f.updated,
         hasAb: f.id === state.activeFieldId ? Boolean(state.ab) : Boolean(f.ab),
-        inJob: state.jobIds.includes(f.id),
+        inJob: jobsOf(f).includes(state.job),
+        jobs: jobsOf(f),
+        done: workSlot(f)?.done === true,
+        order: typeof f.order === "number" && Number.isFinite(f.order) ? f.order : null,
       })),
     sessions: state.sessions.slice(0, 80),
     seasonM2,
@@ -765,15 +914,24 @@ function activeFarm(): FarmRec | null {
 
 function loadField(f: FieldRec): void {
   state.activeFieldId = f.id;
-  state.covered = f.coveredB64 ? unpackCells(f.coveredB64) : new Set();
-  state.path = Array.isArray(f.path)
-    ? f.path.filter(Array.isArray).map((stroke) => stroke.map((p) => ({ x: p.x, y: p.y })))
-    : [];
+  const split = !f.sim && f.work != null;
+  const slot = split ? workSlot(f) : null;
+  const coveredSrc = split ? (slot?.coveredB64 ?? "") : f.coveredB64;
+  const pathSrc = split ? (slot?.path ?? []) : f.path;
+  const acresSrc = split ? (slot?.acresM2 ?? 0) : f.acresM2;
+  state.covered = coveredSrc ? unpackCells(coveredSrc) : new Set();
+  state.path = clonePath(Array.isArray(pathSrc) ? pathSrc.filter(Array.isArray) : []);
+  if (split) {
+    f.path = clonePath(state.path);
+    f.coveredB64 = coveredSrc;
+    f.acresM2 = acresSrc;
+  }
   state.boundary = f.boundary.map((p) => ({ x: p.x, y: p.y }));
   state.boundaryClosed = f.boundaryClosed;
   state.pointA = f.pointA ? { ...f.pointA } : null;
   state.ab = f.ab ? makeAb({ x: f.ab.ax, y: f.ab.ay }, { x: f.ab.bx, y: f.ab.by }, f.ab.nudge) : null;
-  state.acreScale = f.acresM2 > 0 && state.covered.size > 0 ? f.acresM2 / (state.covered.size * CELL_M * CELL_M) : acreScale(state.widthM);
+  state.acreScale =
+    acresSrc > 0 && state.covered.size > 0 ? acresSrc / (state.covered.size * CELL_M * CELL_M) : acreScale(state.widthM);
   const pose = f.pose;
   if (pose) {
     state.x = pose.x;
@@ -804,17 +962,21 @@ function loadField(f: FieldRec): void {
 function syncActive(): void {
   const f = activeField();
   if (!f) return;
-  f.path = state.path;
   f.boundary = state.boundary;
   f.boundaryClosed = state.boundaryClosed;
   f.pointA = state.pointA ? { ...state.pointA } : null;
   f.ab = state.ab
     ? { ax: state.ab.ax, ay: state.ab.ay, bx: state.ab.bx, by: state.ab.by, nudge: state.ab.nudge }
     : null;
-  f.acresM2 = cuttingM2();
-  f.coveredB64 = packCells(state.covered);
   f.pose = { x: state.x, y: state.y, heading: state.heading };
   f.updated = Date.now();
+  if (f.sim) {
+    f.path = state.path;
+    f.acresM2 = cuttingM2();
+    f.coveredB64 = packCells(state.covered);
+    return;
+  }
+  saveLiveWork(f);
 }
 
 function toPersisted(): Persisted {
@@ -847,7 +1009,7 @@ function persist(): void {
   } catch {
     const slim: Persisted = {
       ...data,
-      fields: state.fields.map((f) => ({ ...f, coveredB64: "" })),
+      fields: state.fields.map((f) => ({ ...f, coveredB64: "", work: slimWork(f.work) })),
     };
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
@@ -884,9 +1046,25 @@ function applyPersisted(data: Persisted): void {
     if (!Number.isFinite(f.created)) f.created = Number.isFinite(f.updated) ? f.updated : i + 1;
   });
   state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
-  state.jobIds = Array.isArray(data.jobIds)
-    ? data.jobIds.filter((id) => state.fields.some((f) => f.id === id))
-    : [];
+  const legacyJobIds = new Set(Array.isArray(data.jobIds) ? data.jobIds : []);
+  for (const f of state.fields) {
+    if (f.sim) continue;
+    if (typeof f.order !== "number" || !Number.isFinite(f.order)) delete f.order;
+    const migrated = migrateFieldActivity({
+      path: f.path,
+      coveredB64: f.coveredB64,
+      acresM2: f.acresM2,
+      work: f.work,
+      jobs: f.jobs,
+      inLegacyJob: legacyJobIds.has(f.id),
+      sessions: state.sessions.filter((row) => row.fieldId === f.id),
+      fallbackJob: state.job,
+    });
+    f.work = migrated.work;
+    f.jobs = migrated.jobs;
+    mirrorJob(f);
+  }
+  refreshJobIds();
   state.paceMps = Number.isFinite(data.paceMps) && (data.paceMps as number) > 0 ? (data.paceMps as number) : 0;
   state.acreScale = acreScale(state.widthM);
   const settled = settleFarms(state.fields, data.farms, data.activeFarmId, uid);
@@ -969,6 +1147,8 @@ function makeHereField(): FieldRec {
     coveredB64: "",
     acresM2: 0,
     pose: null,
+    jobs: [],
+    work: {},
   };
 }
 
@@ -991,6 +1171,8 @@ function makeRealField(): FieldRec {
     coveredB64: "",
     acresM2: 0,
     pose: null,
+    jobs: [],
+    work: {},
   };
 }
 
@@ -1579,10 +1761,40 @@ function reuseLastFix(): void {
   onPose(local, null, 0, lastLngLat.accuracy, Date.now());
 }
 
+function activityHasTrack(f: FieldRec): boolean {
+  const slot = workSlot(f);
+  if (!slot) return f.acresM2 > 1 || f.coveredB64.length > 0 || f.path.some((stroke) => stroke.length > 0);
+  return slot.acresM2 > 1 || slot.coveredB64.length > 0 || slot.path.some((stroke) => stroke.length > 0);
+}
+
+/** The first accepted fix can move a fresh Start onto the outline the tractor is inside. */
+function maybeAdoptField(lng: number, lat: number): void {
+  if (!pickFieldOnFix || !state.running || state.source !== "gps") return;
+  pickFieldOnFix = false;
+  if (state.sessionNew !== 0 || pointCount() > adoptBaseline) return;
+  const hitId = containingFieldId(lng, lat);
+  if (!hitId || hitId === state.activeFieldId) return;
+  const hit = state.fields.find((x) => x.id === hitId && !x.sim);
+  if (!hit) return;
+  releaseUnusedStart(hit.id);
+  joinCurrentJob(hit);
+  snapshotField(hit);
+  loadField(hit);
+  adoptBaseline = pointCount();
+  resetCrossing();
+  const continuing = activityHasTrack(hit);
+  say(
+    continuing
+      ? "Continuing " + hit.name + ". Coverage is still on the map."
+      : "Starting " + hit.name + ". The field stays on the map.",
+  );
+}
+
 function onGps(pos: GeolocationPosition): void {
   const c = pos.coords;
   if (staleGpsSample(pos.timestamp, Date.now()) || coarseGpsSample(c.accuracy)) return;
   lastLngLat = { lng: c.longitude, lat: c.latitude, accuracy: c.accuracy ?? 20, at: Date.now() };
+  maybeAdoptField(c.longitude, c.latitude);
   const field = activeField();
   if (!field || field.sim) return;
   if (!field.origin) {
@@ -1770,7 +1982,20 @@ export const engine = {
     emitNow();
   },
   setJob(job: Job): void {
+    if (!isJob(job) || job === state.job) return;
+    const f = activeField();
+    const real = Boolean(f && !f.sim);
+    if (real && state.running && state.source === "gps") {
+      const leaving = makeVisit();
+      if (leaving) pendingVisits.push(leaving);
+    }
+    if (real) syncActive();
     state.job = job;
+    refreshJobIds();
+    if (real && f) {
+      loadField(f);
+      if (state.running) beginSession();
+    }
     persist();
     emitNow();
   },
@@ -1859,8 +2084,19 @@ export const engine = {
   },
   startGps(fieldId?: string): void {
     if (!state.running && (heldCurrent || heldVisits.length > 0)) this.keepOuting();
-    let f = fieldId ? state.fields.find((x) => x.id === fieldId && !x.sim) : undefined;
-    if (!f) f = preferredRealField();
+    const explicit = typeof fieldId === "string" && fieldId.length > 0;
+    let f = explicit ? state.fields.find((x) => x.id === fieldId && !x.sim) : undefined;
+    let standingIn = false;
+    if (!explicit) {
+      const fix = freshLngLat();
+      const hitId = fix ? containingFieldId(fix.lng, fix.lat) : null;
+      if (hitId) {
+        f = state.fields.find((x) => x.id === hitId && !x.sim);
+        standingIn = Boolean(f);
+      }
+      if (!f) f = preferredRealField();
+    }
+    if (!f && explicit) return;
     let createdNow = false;
     if (!f) {
       f = makeRealField();
@@ -1871,6 +2107,7 @@ export const engine = {
 
     const sameCut = state.running && state.source === "gps" && state.activeFieldId === f.id;
     if (sameCut) {
+      if (explicit) pickFieldOnFix = false;
       state.recording = true;
       state.boundaryMode = false;
       if (state.pauseStarted) {
@@ -1885,20 +2122,29 @@ export const engine = {
       return;
     }
 
-    if (state.running && state.activeFieldId && state.activeFieldId !== f.id) {
+    const unused =
+      provisionalJobField != null &&
+      provisionalJobField !== f.id &&
+      state.sessionNew === 0 &&
+      pointCount() <= adoptBaseline;
+    if (state.running && state.activeFieldId && state.activeFieldId !== f.id && !unused) {
       const leaving = makeVisit();
       if (leaving) pendingVisits.push(leaving);
     }
-    syncActive();
+    if (!unused) syncActive();
+    releaseUnusedStart(f.id);
     if (createdNow) outingNewIds.add(f.id);
-    else snapshotField(f);
+    const added = joinCurrentJob(f);
+    if (!createdNow) snapshotField(f);
+    provisionalJobField = !explicit && (createdNow || added) ? f.id : null;
+    pickFieldOnFix = !explicit && !standingIn;
 
     const watchAlive = state.running && state.source === "gps" && watchId !== 0;
     if (!watchAlive) stopLoops();
     resetCrossing();
 
-    if (!state.jobIds.includes(f.id)) state.jobIds.push(f.id);
     loadField(f);
+    adoptBaseline = pointCount();
     state.source = "gps";
     state.running = true;
     state.recording = true;
@@ -1918,7 +2164,7 @@ export const engine = {
     }
     if (!watchId) armGpsWatch();
     else reuseLastFix();
-    const continuing = f.acresM2 > 1 || f.coveredB64.length > 0 || f.path.some((stroke) => stroke.length > 0);
+    const continuing = activityHasTrack(f);
     say(
       state.trackMode === "progress"
         ? "Logging: " + f.name
@@ -2095,7 +2341,12 @@ export const engine = {
     state.overlapKeys = new Set();
     state.recentStamp.clear();
     state.acreScale = acreScale(state.widthM);
-    say("Map cleared for the next cutting. The AB line stays.");
+    const host = activeField();
+    if (host && !host.sim) {
+      ensureWork(host)[state.job] = blankWork();
+      mirrorJob(host);
+    }
+    say("Map cleared for the next pass. The outline stays.");
     persist();
     emitNow();
   },
@@ -2124,8 +2375,7 @@ export const engine = {
     f.updated = Date.now();
     state.fields.unshift(f);
     if (state.running) outingNewIds.add(f.id);
-    if (!state.jobIds.includes(f.id)) state.jobIds.push(f.id);
-    say(f.name + " is in the job. Outline the next field, or go back.");
+    say(f.name + " is saved. Choose the activity when you start it.");
     persist();
     emitNow();
     return f.id;
@@ -2133,8 +2383,84 @@ export const engine = {
   toggleJobField(id: string): void {
     const f = state.fields.find((x) => x.id === id && !x.sim);
     if (!f) return;
-    if (state.jobIds.includes(id)) state.jobIds = state.jobIds.filter((x) => x !== id);
-    else state.jobIds.push(id);
+    this.setFieldJob(id, state.job, !jobsOf(f).includes(state.job));
+  },
+  setFieldJob(id: string, job: Job, on: boolean): void {
+    const f = state.fields.find((x) => x.id === id && !x.sim);
+    if (!f || !isJob(job)) return;
+    const jobs = jobsOf(f);
+    f.jobs = on ? (jobs.includes(job) ? jobs : [...jobs, job]) : jobs.filter((item) => item !== job);
+    refreshJobIds();
+    persist();
+    emitNow();
+  },
+  /** Marks this activity done and keeps the route. Refuses while this field's GPS run is live. */
+  completeField(id: string): boolean {
+    if (state.running && state.activeFieldId === id) {
+      say("End the GPS run first.");
+      return false;
+    }
+    const f = state.fields.find((x) => x.id === id && !x.sim);
+    if (!f) return false;
+    if (f.id === state.activeFieldId) syncActive();
+    const work = ensureWork(f);
+    const prev = work[state.job] ?? blankWork();
+    work[state.job] = {
+      path: clonePath(prev.path),
+      coveredB64: prev.coveredB64,
+      acresM2: prev.acresM2,
+      done: true,
+    };
+    mirrorJob(f);
+    f.updated = Date.now();
+    persist();
+    emitNow();
+    return true;
+  },
+  /** Drops this activity's track and its saved outings. The outline and other activities stay. */
+  clearFieldActivity(id: string): boolean {
+    if (state.running && state.activeFieldId === id) {
+      say("End the GPS run first.");
+      return false;
+    }
+    const f = state.fields.find((x) => x.id === id && !x.sim);
+    if (!f) return false;
+    const work = ensureWork(f);
+    delete work[state.job];
+    state.sessions = state.sessions.filter((row) => !(row.fieldId === id && row.job === state.job));
+    if (f.id === state.activeFieldId) {
+      state.path = [];
+      state.covered = new Set();
+      state.lastPaint = null;
+      state.sessionNew = 0;
+      state.sessionOverlap = 0;
+      state.overlapKeys = new Set();
+      state.recentStamp.clear();
+      state.acreScale = acreScale(state.widthM);
+    }
+    mirrorJob(f);
+    f.updated = Date.now();
+    persist();
+    emitNow();
+    return true;
+  },
+  reorderFields(ids: string[]): void {
+    const seen = new Set<string>();
+    let n = 0;
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      const f = state.fields.find((x) => x.id === id && onThisFarm(x));
+      if (!f) continue;
+      f.order = n;
+      seen.add(id);
+      n += 1;
+    }
+    const rest = state.fields.filter(onThisFarm).sort((a, b) => a.created - b.created || a.name.localeCompare(b.name));
+    for (const f of rest) {
+      if (seen.has(f.id)) continue;
+      f.order = n;
+      n += 1;
+    }
     persist();
     emitNow();
   },
@@ -2279,18 +2605,22 @@ export const engine = {
   discardOuting(): void {
     for (const id of outingNewIds) {
       state.fields = state.fields.filter((f) => f.id !== id);
-      state.jobIds = state.jobIds.filter((x) => x !== id);
     }
     for (const [id, backup] of outingBackup) {
       const f = state.fields.find((x) => x.id === id);
       if (!f) continue;
-      f.path = backup.path;
+      f.path = clonePath(backup.path);
       f.coveredB64 = backup.coveredB64;
       f.acresM2 = backup.acresM2;
-      f.boundary = backup.boundary;
+      f.boundary = backup.boundary.map((p) => ({ x: p.x, y: p.y }));
       f.boundaryClosed = backup.boundaryClosed;
-      f.pose = backup.pose;
+      f.pose = backup.pose ? { ...backup.pose } : null;
+      if (!f.sim) {
+        f.work = cloneWorkMap(backup.work);
+        f.jobs = [...(backup.jobs ?? [])];
+      }
     }
+    refreshJobIds();
     if (state.activeFieldId && !state.fields.some((f) => f.id === state.activeFieldId)) {
       state.activeFieldId = state.fields.find((f) => !f.sim)?.id ?? state.fields[0]?.id ?? null;
     }
