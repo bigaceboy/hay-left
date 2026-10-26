@@ -15,6 +15,7 @@ import { FarmBar, NewFarmSheet } from "@/components/farm-bar";
 import { CabMediaLayer, CabMediaProvider, ListenButton } from "@/components/cab-media";
 import { FieldPlan } from "@/components/field-plan";
 import { MachinePicker } from "@/components/machine-picker";
+import { WorkEstimate } from "@/components/work-estimate";
 import { engine, type Job, type SessionRec, type Snap } from "@/lib/engine";
 import { GOOD_ACCURACY_M, locateField, namedFieldCheck, type LocateDecision } from "@/lib/field-locate";
 import { compareFieldOrder } from "@/lib/field-work";
@@ -38,7 +39,7 @@ function jobMeta(job: Job): (typeof JOBS)[number] {
 
 const PRESETS = [5, 6, 7, 9, 10, 12, 15];
 
-type View = "home" | "work" | "fields" | "history" | "recap" | "plan" | "pick" | "locate" | "check";
+type View = "home" | "work" | "fields" | "history" | "recap" | "plan" | "pick" | "locate" | "check" | "estimate";
 
 function useSnap(): Snap {
   return useSyncExternalStore(engine.subscribe, engine.snap, engine.snap);
@@ -175,6 +176,7 @@ export function HaylineApp() {
   const [view, setView] = useState<View>("home");
   const [planFrom, setPlanFrom] = useState<"home" | "pick">("home");
   const [planFollow, setPlanFollow] = useState(false);
+  const [estimateFrom, setEstimateFrom] = useState<"home" | "pick" | "fields">("home");
   const [planTitle, setPlanTitle] = useState("Outline fields");
   const [checkId, setCheckId] = useState<string | null>(null);
   const [rig, setRig] = useState(false);
@@ -256,6 +258,10 @@ export function HaylineApp() {
           }}
           onHistory={() => setView("history")}
           onRig={() => setRig(true)}
+          onEstimate={() => {
+            setEstimateFrom("home");
+            setView("estimate");
+          }}
         />
       )}
       {view === "locate" && (
@@ -317,6 +323,10 @@ export function HaylineApp() {
             setPlanFollow(false);
             setView("plan");
           }}
+          onEstimate={() => {
+            setEstimateFrom("pick");
+            setView("estimate");
+          }}
         />
       )}
       {view === "fields" && (
@@ -339,9 +349,20 @@ export function HaylineApp() {
               go: () => engine.deleteField(id),
             })
           }
+          onEstimate={() => {
+            setEstimateFrom("fields");
+            setView("estimate");
+          }}
         />
       )}
       {view === "history" && <SessionLog snap={snap} onBack={() => setView("home")} />}
+      {view === "estimate" && (
+        <WorkEstimate
+          snap={snap}
+          fallbackId={estimateFrom === "pick" && snap.fieldId && !snap.fieldSim ? snap.fieldId : null}
+          onBack={() => setView(estimateFrom)}
+        />
+      )}
       {view === "plan" && (
         <FieldPlan
           snap={snap}
@@ -1211,6 +1232,7 @@ function Home({
   onHere,
   onHistory,
   onRig,
+  onEstimate,
 }: {
   snap: Snap;
   onGps: () => void;
@@ -1223,6 +1245,7 @@ function Home({
   onHere: () => void;
   onHistory: () => void;
   onRig: () => void;
+  onEstimate: () => void;
 }) {
   const [machinesOpen, setMachinesOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
@@ -1391,6 +1414,14 @@ function Home({
         >
           <Play className="size-5" />
           {gpsRunning ? "Back to " + modeName : "Start " + modeName}
+        </button>
+        <button
+          type="button"
+          onClick={onEstimate}
+          className="flex h-14 items-center justify-center gap-2 rounded-xl bg-amber text-base font-semibold text-amber-ink"
+        >
+          <Gauge className="size-5" />
+          Estimate
         </button>
         <p className="text-center text-sm text-muted">
           {gpsRunning
@@ -1946,11 +1977,13 @@ function FieldSwitch({
   onBack,
   onPick,
   onOutline,
+  onEstimate,
 }: {
   snap: Snap;
   onBack: () => void;
   onPick: (id: string) => void;
   onOutline: () => void;
+  onEstimate: () => void;
 }) {
   const numbers = fieldNumbers(snap.fields);
   const ordered = snap.fields.filter((f) => !f.sim).sort(compareFieldOrder);
@@ -1962,6 +1995,16 @@ function FieldSwitch({
           ? snap.fieldName + " is paused and saved. GPS stays on. Back keeps cutting this field."
           : "Pick a field. GPS stays on."}
       </p>
+      <div className="px-4 pt-3">
+        <button
+          type="button"
+          onClick={onEstimate}
+          className="flex h-14 w-full items-center justify-center gap-2 rounded-xl bg-amber text-base font-semibold text-amber-ink"
+        >
+          <Gauge className="size-5" />
+          Estimate
+        </button>
+      </div>
       <div className="px-4 pt-3">
         <WakeNotice wake={snap.wake} />
       </div>
@@ -2016,11 +2059,13 @@ function Fields({
   onBack,
   onOpen,
   onDelete,
+  onEstimate,
 }: {
   snap: Snap;
   onBack: () => void;
   onOpen: (id: string, sim: boolean) => void;
   onDelete: (id: string, name: string) => void;
+  onEstimate: () => void;
 }) {
   const [name, setName] = useState("");
   const [editId, setEditId] = useState<string | null>(null);
@@ -2037,6 +2082,16 @@ function Fields({
         {snap.activeFarmName ? " Showing " + snap.activeFarmName + "." : ""}
       </p>
       <FarmBar snap={snap} className="px-4 pb-3" />
+      <div className="px-4 pb-3">
+        <button
+          type="button"
+          onClick={onEstimate}
+          className="flex h-14 w-full items-center justify-center gap-2 rounded-xl bg-amber text-base font-semibold text-amber-ink"
+        >
+          <Gauge className="size-5" />
+          Estimate
+        </button>
+      </div>
       {ordered.length === 0 ? (
         <p className="px-4 text-sm text-muted">No fields saved yet.</p>
       ) : (

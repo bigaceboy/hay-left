@@ -2051,6 +2051,11 @@ export const engine = {
   fieldShapes(): LocateField[] {
     return collectFieldShapes();
   },
+  /** Last fix from the GPS run already in progress. Does not start or stop the watch. */
+  gpsFix(): { lng: number; lat: number; accuracyM: number } | null {
+    if (state.source !== "gps" || !state.running || !lastLngLat) return null;
+    return { lng: lastLngLat.lng, lat: lastLngLat.lat, accuracyM: lastLngLat.accuracy };
+  },
   /**
    * Start GPS on a field the farmer or the locator chose.
    * Moves the cab onto that field's farm. Does nothing when the id is unknown.
