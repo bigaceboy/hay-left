@@ -27,7 +27,22 @@ import {
   type Units,
   type XY,
 } from "@/lib/geo";
-import { advanceCrossing, GOOD_ACCURACY_M, type LocateField } from "@/lib/field-locate";
+import {
+  advanceCrossing,
+  GOOD_ACCURACY_M,
+  WORK_COUNT_ACCURACY_M,
+  workCountDecision,
+  type LocateField,
+} from "@/lib/field-locate";
+import {
+  entryStatus,
+  paceSampleOnEntry,
+  stepWorkClock,
+  waitingClock,
+  workCountedMs,
+  type WorkClock,
+  type WorkGateReason,
+} from "@/lib/entry-clock";
 import { FIELD_COLORS, fieldColor, isFieldColor, settleFarms, type FarmRec } from "@/lib/farms";
 import {
   JOB_IDS,
@@ -150,6 +165,9 @@ export type Snap = {
   steer: "left" | "right" | "on" | null;
   ab: "none" | "need-b" | "set";
   message: string | null;
+  /** Set while Begin logging anyway is waiting on the boundary. Null on a normal run. */
+  entryNote: string | null;
+  entryKind: "waiting" | "logging" | "paused" | null;
   fieldName: string | null;
   fieldId: string | null;
   fieldSim: boolean;
@@ -267,6 +285,10 @@ type Live = {
   sessionStarted: number | null;
   pausedMs: number;
   pauseStarted: number | null;
+  /** When true, acres, work time, and field pace count only inside the boundary. The route still draws. */
+  deferWork: boolean;
+  workClock: WorkClock;
+  workGateReason: WorkGateReason;
   movingMs: number;
   sessionDistanceM: number;
   /** Both pace totals for this visit. Not saved while the run is still going. */
@@ -336,6 +358,9 @@ function blankLive(): Live {
     sessionStarted: null,
     pausedMs: 0,
     pauseStarted: null,
+    deferWork: false,
+    workClock: waitingClock(),
+    workGateReason: "none",
     movingMs: 0,
     sessionDistanceM: 0,
     pace: emptyPace(),
@@ -423,6 +448,10 @@ let outingBackup = new Map<string, FieldBackup>();
 let outingNewIds = new Set<string>();
 /** Start with no field chosen: the first real fix inside an outline adopts that field. */
 let pickFieldOnFix = false;
+/** The next startGps counts work only after the fix enters the chosen field. */
+let pendingDeferWork = false;
+/** The segment that crosses into the field is drawn, but it is not stamped as acres. */
+let skipNextStamp = false;
 /** Field joined only because Start guessed it. A better fix can undo that join. */
 let provisionalJobField: string | null = null;
 /** Path length when this outing loaded its field. Growth means the route has started. */
@@ -739,8 +768,52 @@ function overlapSessionM2(): number {
   return state.sessionOverlap * cellM2();
 }
 
+/** Normal runs always count. A deferred run counts only while the open stretch is running. */
+function countingWork(): boolean {
+  if (!state.deferWork) return true;
+  return state.workClock.countStarted != null;
+}
+
+function elapsedSecNow(now: number): number {
+  if (!state.sessionStarted) return 0;
+  if (state.deferWork) return workCountedMs(state.workClock, now) / 1000;
+  let paused = state.pausedMs;
+  if (!state.recording && state.pauseStarted) paused += now - state.pauseStarted;
+  return Math.max(0, (now - state.sessionStarted - paused) / 1000);
+}
+
+function currentWorkDecision(): { count: boolean; reason: WorkGateReason } {
+  const field = activeField();
+  if (!field?.origin || !state.hasFix) return { count: false, reason: "none" };
+  const shape = collectFieldShapes().find((item) => item.id === field.id);
+  if (!shape) return { count: false, reason: "none" };
+  return workCountDecision(fromLocal(field.origin, state.x, state.y), state.accuracyM, shape);
+}
+
+function syncWorkGate(now: number): void {
+  if (!state.deferWork) return;
+  const decision = currentWorkDecision();
+  state.workGateReason = decision.reason;
+  const counting = decision.count && state.recording;
+  state.workClock = stepWorkClock(state.workClock, now, counting);
+}
+
+function entryBanner(): { note: string; kind: "waiting" | "logging" | "paused" } {
+  return entryStatus({
+    name: activeField()?.name ?? "the field",
+    entered: state.workClock.entered,
+    counting: countingWork(),
+    recording: state.recording,
+    reason: state.workGateReason,
+  });
+}
+
 /** Instant speed stays on speedMps for painting. This is only what the screen and time-left use. */
 function shownSpeed(): { mps: number; from: "phone" | "points" | null; pace: number } {
+  if (state.deferWork && state.running && !countingWork()) {
+    const mps = state.speedMps > RIDICULOUS_MPS ? 0 : state.speedMps;
+    return { mps, from: state.hasFix ? "phone" : null, pace: state.paceMps };
+  }
   const track = trackAverageMps(state.pace);
   if (state.running && state.source === "gps" && state.paceShow === "points" && track != null) {
     return { mps: track, from: "points", pace: track };
@@ -771,11 +844,8 @@ function buildSnap(): Snap {
     else steer = "on";
   }
   const now = Date.now();
-  let paused = state.pausedMs;
-  if (!state.recording && state.pauseStarted) paused += now - state.pauseStarted;
-  const elapsedSec = state.sessionStarted
-    ? Math.max(0, (now - state.sessionStarted - paused) / 1000)
-    : 0;
+  const elapsedSec = elapsedSecNow(now);
+  const banner = state.deferWork && state.running && state.source === "gps" ? entryBanner() : null;
   const boundaryM2 = state.boundaryClosed ? polygonArea(state.boundary) : null;
   const year = new Date().getFullYear();
   let seasonM2 = 0;
@@ -844,7 +914,7 @@ function buildSnap(): Snap {
     source: state.source,
     gpsStatus: state.gpsStatus,
     recording: state.recording,
-    painting: state.running && state.recording && !state.headland && state.hasFix,
+    painting: state.running && state.recording && !state.headland && state.hasFix && countingWork(),
     boundaryMode: state.boundaryMode,
     hasFix: state.hasFix,
     speed,
@@ -863,6 +933,8 @@ function buildSnap(): Snap {
     steer,
     ab: state.ab ? "set" : state.pointA ? "need-b" : "none",
     message: state.message,
+    entryNote: banner?.note ?? null,
+    entryKind: banner?.kind ?? null,
     fieldName: activeField()?.name ?? null,
     fieldId: state.activeFieldId,
     fieldSim: activeField()?.sim ?? false,
@@ -976,7 +1048,32 @@ function syncActive(): void {
     f.coveredB64 = packCells(state.covered);
     return;
   }
+  if (state.deferWork && !state.workClock.entered) {
+    const savedPath = state.path;
+    const savedCovered = state.covered;
+    const slot = outingBackup.get(f.id)?.work?.[state.job];
+    state.path = clonePath(slot?.path ?? []);
+    state.covered = slot?.coveredB64 ? unpackCells(slot.coveredB64) : new Set();
+    saveLiveWork(f);
+    state.path = savedPath;
+    state.covered = savedCovered;
+    return;
+  }
   saveLiveWork(f);
+}
+
+/** An approach that never entered the field is not stored as work. */
+function dropUnworkedApproach(): void {
+  if (!state.deferWork || state.workClock.entered) return;
+  const f = activeField();
+  const slot = f ? outingBackup.get(f.id)?.work?.[state.job] : undefined;
+  state.path = clonePath(slot?.path ?? []);
+  state.covered = slot?.coveredB64 ? unpackCells(slot.coveredB64) : new Set();
+  state.sessionNew = 0;
+  state.sessionOverlap = 0;
+  state.sessionDistanceM = 0;
+  state.movingMs = 0;
+  state.deferWork = false;
 }
 
 function toPersisted(): Persisted {
@@ -1197,6 +1294,7 @@ function updateHeadland(): void {
 }
 
 function noteMotion(dtMs: number, from: XY | null, to: XY): void {
+  if (!countingWork()) return;
   if (!from) return;
   const d = Math.hypot(to.x - from.x, to.y - from.y);
   if (d < 0.05 || d > 80) return;
@@ -1220,7 +1318,7 @@ function paintTo(to: XY): void {
     !state.recording ||
     state.headland ||
     !state.running ||
-    (state.accuracyM > 30 && state.source === "gps");
+    (state.accuracyM > WORK_COUNT_ACCURACY_M && state.source === "gps");
   if (blocked) {
     state.lastPaint = { ...to };
     state.recentStamp.clear();
@@ -1249,6 +1347,16 @@ function paintTo(to: XY): void {
   }
   stroke.push({ ...to });
   while (pointCount() > 9000 && state.path.length > 1) state.path.shift();
+  if (!countingWork()) {
+    skipNextStamp = state.deferWork;
+    state.recentStamp.clear();
+    return;
+  }
+  if (skipNextStamp) {
+    skipNextStamp = false;
+    state.recentStamp.clear();
+    return;
+  }
   const hit = stampSwath(
     state.covered,
     state.overlapKeys,
@@ -1335,11 +1443,17 @@ function onPose(
   state.x = raw.x;
   state.y = raw.y;
   state.speedMps = speedMps;
-  if (speedMps > 0.5 && speedMps < 9) {
+  state.accuracyM = accuracyM;
+  state.hasFix = true;
+  const wasCounting = countingWork();
+  syncWorkGate(t || Date.now());
+  const nowCounting = countingWork();
+  if (nowCounting && speedMps > 0.5 && speedMps < 9) {
     state.paceMps = state.paceMps > 0 ? state.paceMps * 0.92 + speedMps * 0.08 : speedMps;
   }
   // The outing average must not replace speedMps. Painting and coast follow the instant reading.
-  if (state.source === "gps" && state.running && !rejoining) {
+  // A deferred run skips this until the fix is inside, so the drive to the field stays out of the pace.
+  if (state.source === "gps" && state.running && !rejoining && nowCounting) {
     const gapSec = lastRealFixAt ? Math.max(0, sinceReal / 1000) : 0;
     const distM = lastRealFixAt && !relocated ? Math.hypot(raw.x - lastRealX, raw.y - lastRealY) : null;
     const next: PaceFold = foldPaceSample(
@@ -1349,15 +1463,16 @@ function onPose(
         phoneStreak: state.phoneStreak,
         lastPhoneMps: state.lastPhoneMps,
       },
-      { distM, gapSec, reportedMps: reported, accuracyM, hasPrevious: lastRealFixAt > 0 },
+      paceSampleOnEntry(
+        { distM, gapSec, reportedMps: reported, accuracyM, hasPrevious: lastRealFixAt > 0 },
+        !wasCounting,
+      ),
     );
     state.pace = next.pace;
     state.paceShow = next.paceShow;
     state.phoneStreak = next.phoneStreak;
     state.lastPhoneMps = next.lastPhoneMps;
   }
-  state.accuracyM = accuracyM;
-  state.hasFix = true;
   if (state.source === "gps") {
     const at = t || Date.now();
     if (!courseAnchor || relocated) courseAnchor = { x: raw.x, y: raw.y, at };
@@ -1367,7 +1482,9 @@ function onPose(
   }
   const imp = here();
   updateHeadland();
-  if (!rejoining && state.running && state.sessionStarted) noteMotion(coastWasRolling ? 0 : dt, prevGuided, imp);
+  if (!rejoining && state.running && state.sessionStarted && nowCounting && wasCounting) {
+    noteMotion(coastWasRolling ? 0 : dt, prevGuided, imp);
+  }
   if (!rejoining && state.boundaryMode && state.running) {
     const last = state.boundary[state.boundary.length - 1];
     if (!last || Math.hypot(imp.x - last.x, imp.y - last.y) > 4) {
@@ -1550,14 +1667,17 @@ function beginSession(): void {
   state.lastMoveAt = Date.now();
   state.gpsReady = state.source === "practice";
   state.lastPaint = state.hasFix ? here() : null;
+  state.deferWork = false;
+  state.workClock = waitingClock();
+  state.workGateReason = "none";
+  skipNextStamp = false;
 }
 
 function makeVisit(): SessionRec | null {
+  if (state.deferWork && !state.workClock.entered) return null;
   const ran = state.sessionDistanceM > 8 || state.sessionNew > 0;
   if (!ran || !state.sessionStarted || !state.activeFieldId) return null;
-  let paused = state.pausedMs;
-  if (!state.recording && state.pauseStarted) paused += Date.now() - state.pauseStarted;
-  const seconds = state.sessionStarted ? Math.max(0, (Date.now() - state.sessionStarted - paused) / 1000) : 0;
+  const seconds = elapsedSecNow(Date.now());
   const avg = state.movingMs > 500 ? state.sessionDistanceM / (state.movingMs / 1000) : 0;
   const gpsMps = phoneAverageMps(state.pace);
   const pointsMps = trackAverageMps(state.pace);
@@ -2067,6 +2187,16 @@ export const engine = {
     this.startGps(f.id);
     return state.activeFieldId === f.id;
   },
+  /**
+   * Start GPS on the selected field even though the fix is still outside it.
+   * The route draws now. Time, pace, and acres wait until the fix enters that boundary.
+   */
+  beginLoggingAnyway(id: string): boolean {
+    pendingDeferWork = true;
+    const ok = this.beginLoggedField(id);
+    if (!ok) pendingDeferWork = false;
+    return ok && state.deferWork;
+  },
   acceptFieldSwitch(): void {
     const offer = switchOffer;
     if (!offer) return;
@@ -2101,17 +2231,24 @@ export const engine = {
       }
       if (!f) f = preferredRealField();
     }
-    if (!f && explicit) return;
+    if (!f && explicit) {
+      pendingDeferWork = false;
+      return;
+    }
     let createdNow = false;
     if (!f) {
       f = makeRealField();
       state.fields.unshift(f);
       createdNow = true;
     }
-    if (f.sim) return;
+    if (f.sim) {
+      pendingDeferWork = false;
+      return;
+    }
 
     const sameCut = state.running && state.source === "gps" && state.activeFieldId === f.id;
     if (sameCut) {
+      pendingDeferWork = false;
       if (explicit) pickFieldOnFix = false;
       state.recording = true;
       state.boundaryMode = false;
@@ -2157,6 +2294,10 @@ export const engine = {
     state.boundaryMode = false;
     state.gpsStatus = "searching";
     beginSession();
+    if (pendingDeferWork) {
+      state.deferWork = true;
+      pendingDeferWork = false;
+    }
     acceptNextFix();
     if (!clockTimer) startClock();
     else void holdWake();
@@ -2169,16 +2310,18 @@ export const engine = {
     }
     if (!watchId) armGpsWatch();
     else reuseLastFix();
-    const continuing = activityHasTrack(f);
-    say(
-      state.trackMode === "progress"
-        ? "Logging: " + f.name
-        : continuing
-          ? "Continuing " + f.name + ". Coverage is still on the map."
-          : f.ab
-            ? "Starting " + f.name + ". Guidance restored."
-            : "Starting " + f.name + ". Tap Set A when you are lined up.",
-    );
+    if (!state.deferWork) {
+      const continuing = activityHasTrack(f);
+      say(
+        state.trackMode === "progress"
+          ? "Logging: " + f.name
+          : continuing
+            ? "Continuing " + f.name + ". Coverage is still on the map."
+            : f.ab
+              ? "Starting " + f.name + ". Guidance restored."
+              : "Starting " + f.name + ". Tap Set A when you are lined up.",
+      );
+    }
     persist();
     emitNow();
   },
@@ -2189,6 +2332,7 @@ export const engine = {
       state.recording = false;
       state.pauseStarted = Date.now();
     }
+    syncWorkGate(Date.now());
     syncActive();
     persist();
     say("Field paused. Pick the next one, or outline it.");
@@ -2203,6 +2347,7 @@ export const engine = {
         state.pauseStarted = null;
       }
     }
+    syncWorkGate(Date.now());
     const name = activeField()?.name ?? "This field";
     say(name + " — coverage is painting again.");
     emitNow();
@@ -2305,6 +2450,7 @@ export const engine = {
       state.pausedMs += Date.now() - state.pauseStarted;
       state.pauseStarted = null;
     }
+    syncWorkGate(Date.now());
     say(state.recording ? "Coverage is painting again." : "Coverage paused. Guidance stays on.");
     emitNow();
   },
@@ -2580,6 +2726,7 @@ export const engine = {
   },
   /** Stop GPS and hold the outing until Save or Don't save. */
   finishForReview(): SessionRec | null {
+    dropUnworkedApproach();
     syncActive();
     const current = makeVisit();
     const shown = current ?? pendingVisits[pendingVisits.length - 1] ?? null;
@@ -2653,6 +2800,7 @@ export const engine = {
     return all;
   },
   endSession(): SessionRec | null {
+    dropUnworkedApproach();
     const current = makeVisit();
     const shown = current ?? pendingVisits[pendingVisits.length - 1] ?? null;
     commitVisits(current);

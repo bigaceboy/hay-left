@@ -7,6 +7,7 @@ import {
   advanceCrossing,
   locateField,
   namedFieldCheck,
+  workCountDecision,
   type LocateField,
 } from "./field-locate.ts";
 
@@ -201,5 +202,29 @@ describe("namedFieldCheck", () => {
 
   it("waits until there is a fix", () => {
     assert.equal(namedFieldCheck(null, null, fieldX).action, "wait");
+  });
+});
+
+describe("workCountDecision", () => {
+  it("counts a tight fix inside the boundary", () => {
+    assert.deepEqual(workCountDecision(insideX, 8, fieldX), { count: true, reason: "inside" });
+  });
+
+  it("does not count a fix outside the boundary", () => {
+    assert.deepEqual(workCountDecision(outside, 8, fieldX), { count: false, reason: "outside" });
+  });
+
+  it("pauses on a weak fix near the field and counts again once it is inside", () => {
+    assert.equal(workCountDecision(outside, 80, fieldX).count, false);
+    assert.equal(workCountDecision(outside, 80, fieldX).reason, "weak");
+    assert.deepEqual(workCountDecision(insideX, 8, fieldX), { count: true, reason: "inside" });
+  });
+
+  it("pauses a loose fix even when the point sits inside the outline", () => {
+    assert.deepEqual(workCountDecision(insideX, 40, fieldX), { count: false, reason: "weak" });
+  });
+
+  it("does not count when there is no fix", () => {
+    assert.deepEqual(workCountDecision(null, null, fieldX), { count: false, reason: "none" });
   });
 });

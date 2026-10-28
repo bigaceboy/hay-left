@@ -2,6 +2,8 @@ import { pointInPolygon, toLocal, type LngLat, type XY } from "./geo.ts";
 
 /** A fix tighter than this can choose a field on its own. Looser fixes only fill the picker. */
 export const GOOD_ACCURACY_M = 25;
+/** Looser than this, a fix does not count acres or work time. The route uses the same limit. */
+export const WORK_COUNT_ACCURACY_M = 30;
 /** A field saved as a pin, not an outline, matches only inside this radius. */
 export const CENTER_REACH_M = 400;
 /** Overlapping outlines this close in depth are a tie, so the picker asks. */
@@ -190,6 +192,38 @@ export function namedFieldCheck(
     }
   }
   return { action: "mismatch", meters, insideId };
+}
+
+export type WorkCountDecision = {
+  count: boolean;
+  reason: "inside" | "outside" | "weak" | "none";
+};
+
+/**
+ * Acres, work time, and field pace count only when this fix is inside the named field.
+ * A weak fix, or a fix outside the boundary, pauses counting. The route is drawn either way.
+ */
+export function workCountDecision(
+  point: LngLat | null,
+  accuracyM: number | null,
+  field: LocateField,
+): WorkCountDecision {
+  const usable = point && Number.isFinite(point.lng) && Number.isFinite(point.lat) ? point : null;
+  if (!usable) return { count: false, reason: "none" };
+  const accuracy = accuracyOf(accuracyM);
+  if (accuracy == null) return { count: false, reason: "none" };
+  const hit = measureField(usable, field);
+  if (insideNamed(usable, accuracy, field) && accuracy <= WORK_COUNT_ACCURACY_M) {
+    return { count: true, reason: "inside" };
+  }
+  if (!hit.inside && Number.isFinite(hit.meters) && hit.meters > 0) {
+    if (accuracy > WORK_COUNT_ACCURACY_M && !outsideNamed(usable, accuracy, field)) {
+      return { count: false, reason: "weak" };
+    }
+    return { count: false, reason: "outside" };
+  }
+  if (outsideNamed(usable, accuracy, field)) return { count: false, reason: "outside" };
+  return { count: false, reason: "weak" };
 }
 
 export function advanceCrossing(input: {

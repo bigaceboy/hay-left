@@ -1001,50 +1001,73 @@ function FieldTapCheck({
   }
 
   return (
-    <main className="mx-auto flex min-h-dvh w-full max-w-lg flex-col px-4 pt-6 safe-b">
-      <h1 className="text-3xl font-semibold tracking-tight">{"Not in " + name}</h1>
+    <main className="mx-auto flex min-h-dvh w-full max-w-lg min-w-0 flex-col overflow-y-auto overflow-x-hidden px-4 pt-6 pb-4 safe-b">
+      <h1 className="break-words text-3xl font-semibold tracking-tight">{"Not in " + name}</h1>
       <p className="mt-2 text-sm text-muted">
         {other ? "GPS is inside " + other.name + ". " : ""}
         {away + " Nothing is logged on " + name + "."}
       </p>
-      <div className="mt-6 grid gap-2">
+      <div className="mt-6 grid w-full min-w-0 gap-3">
         {other && (
           <button
             type="button"
             onClick={() => {
               if (engine.beginLoggedField(other.id)) onLogged();
             }}
-            className="flex h-14 items-center justify-center rounded-xl bg-green text-base font-semibold text-green-ink"
+            className="flex min-h-16 w-full items-center justify-center rounded-xl bg-green px-3 text-center text-base font-semibold leading-tight text-green-ink"
           >
             {"Log " + other.name}
           </button>
         )}
         <button
           type="button"
+          onClick={() => {
+            if (engine.beginLoggingAnyway(fieldId)) onLogged();
+          }}
+          className={
+            "flex min-h-16 w-full items-center justify-center rounded-xl px-3 text-center text-base font-semibold leading-tight " +
+            (other ? "bg-amber text-amber-ink" : "bg-green text-green-ink")
+          }
+        >
+          Begin logging anyway
+        </button>
+        <button
+          type="button"
           onClick={onNewField}
-          className="flex h-14 items-center justify-center rounded-xl border border-line bg-surface text-base font-semibold"
+          className="flex min-h-16 w-full items-center justify-center rounded-xl border border-line bg-surface px-3 text-center text-base font-semibold leading-tight"
         >
           New field
         </button>
         <button
           type="button"
           onClick={() => setNewFarm(true)}
-          className="flex h-14 items-center justify-center rounded-xl border border-line bg-surface text-base font-semibold"
+          className="flex min-h-16 w-full items-center justify-center rounded-xl border border-line bg-surface px-3 text-center text-base font-semibold leading-tight"
         >
           New farm
         </button>
         <button
           type="button"
           onClick={onCancel}
-          className="flex h-14 items-center justify-center rounded-xl border border-line bg-surface-2 text-base font-semibold"
+          className="flex min-h-16 w-full items-center justify-center rounded-xl border border-line bg-surface-2 px-3 text-center text-base font-semibold leading-tight"
         >
           Cancel
         </button>
       </div>
       <p className="mt-4 text-sm text-muted">
-        New field outlines where you are. New farm adds a farm. Cancel leaves tracking off.
+        Begin logging anyway draws the route now. Time and acres start when you enter this field. New field outlines
+        where you are. New farm adds a farm. Cancel leaves tracking off.
       </p>
     </main>
+  );
+}
+
+function EntryNote({ note, kind }: { note: string | null; kind: Snap["entryKind"] }) {
+  if (!note || !kind) return null;
+  const tone = kind === "logging" ? "bg-green text-green-ink" : "bg-amber text-amber-ink";
+  return (
+    <p role="status" className={"mt-2 truncate rounded-xl px-3 py-2 text-center text-sm font-semibold " + tone}>
+      {note}
+    </p>
   );
 }
 
@@ -1657,6 +1680,7 @@ function Work({
             <span key={i} className={"lamp " + (lamp === "off" ? "" : lamp)} />
           ))}
         </div>
+        <EntryNote note={snap.entryNote} kind={snap.entryKind} />
       </div>
       <div className="status-line flex items-center gap-2 border-b border-line px-3 py-1 text-xs text-muted">
         <p className="min-w-0 flex-1 truncate">
@@ -1807,15 +1831,29 @@ function ProgressWork({
             <Settings className="size-5" />
           </button>
         </div>
-        {snap.message?.startsWith("Logging:") && (
-          <p role="status" className="mt-2 rounded-xl bg-green px-3 py-2 text-center text-sm font-semibold text-green-ink">
-            {snap.message}
-          </p>
+        {snap.entryNote ? (
+          <EntryNote note={snap.entryNote} kind={snap.entryKind} />
+        ) : (
+          snap.message?.startsWith("Logging:") && (
+            <p role="status" className="mt-2 truncate rounded-xl bg-green px-3 py-2 text-center text-sm font-semibold text-green-ink">
+              {snap.message}
+            </p>
+          )
         )}
         <div className="mt-2 grid grid-cols-4 gap-1">
           <Readout k="Covered" v={areaText(snap.cuttingM2, snap.units)} u={unit} />
           <Readout k="Left" v={leftM2 == null ? "—" : areaText(leftM2, snap.units)} u={leftM2 == null ? "outline field" : unit} />
-          <Readout k="Farming" v={clock(snap.elapsedSec)} u={snap.recording ? "this run" : "paused"} />
+          <Readout
+            k="Farming"
+            v={clock(snap.elapsedSec)}
+            u={
+              snap.entryKind === "waiting"
+                ? "waiting"
+                : snap.entryKind === "paused" || !snap.recording
+                  ? "paused"
+                  : "this run"
+            }
+          />
           <Readout
             k="Time left"
             v={leftM2 == null ? "—" : leftLabel(snap.fieldLeftSec)}
