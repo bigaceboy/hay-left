@@ -33,16 +33,46 @@ export function clipboardYoutubeUrl(text: string): string | null {
   return parseYoutubeId(trimmed) ? trimmed : null;
 }
 
+/** Centered play control on the mini viewer. Shared with the overlap check. */
+export const YOUTUBE_VIEWER_PLAY_PX = 48;
+/** Seek strip touch height. Half of it hangs below the picture so the track sits on the bottom edge. */
+export const YOUTUBE_SEEK_TOUCH_PX = 44;
+
 export function youtubeEmbedUrl(id: string, origin: string, startSeconds = 0): string {
   const url = new URL(`https://www.youtube-nocookie.com/embed/${id}`);
   url.searchParams.set("enablejsapi", "1");
   url.searchParams.set("playsinline", "1");
   url.searchParams.set("rel", "0");
   url.searchParams.set("modestbranding", "1");
+  // Native controls put the seek bar through the middle of this short viewer.
+  url.searchParams.set("controls", "0");
   if (origin) url.searchParams.set("origin", origin);
   const start = Math.floor(startSeconds);
   if (start >= 1 && start < 12 * 60 * 60) url.searchParams.set("start", String(start));
   return url.toString();
+}
+
+/** The seek strip is centered on the viewer's bottom edge. True when it misses the centered play control. */
+export function seekTouchClearsCenteredPlay(
+  viewerHeight: number,
+  playPx = YOUTUBE_VIEWER_PLAY_PX,
+  touchPx = YOUTUBE_SEEK_TOUCH_PX,
+): boolean {
+  if (!(viewerHeight > 0) || !(playPx > 0) || touchPx < 44) return false;
+  const playBottom = (viewerHeight + playPx) / 2;
+  const touchTop = viewerHeight - touchPx / 2;
+  return touchTop >= playBottom;
+}
+
+export function formatMediaClock(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const whole = Math.floor(seconds);
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor((whole % 3600) / 60);
+  const secs = whole % 60;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  if (hours > 0) return `${hours}:${pad(minutes)}:${pad(secs)}`;
+  return `${minutes}:${pad(secs)}`;
 }
 
 const YOUTUBE_SPOT_KEY = "hayline.youtube.spot";
@@ -132,6 +162,16 @@ export function readYoutubeSeconds(data: unknown): number | null {
   const currentTime = (rec.info as { currentTime?: unknown }).currentTime;
   if (typeof currentTime !== "number" || !Number.isFinite(currentTime) || currentTime < 0) return null;
   return currentTime;
+}
+
+export function readYoutubeDuration(data: unknown): number | null {
+  const rec = youtubeMessage(data);
+  if (!rec || (rec.event !== "infoDelivery" && rec.event !== "initialDelivery")) return null;
+  if (!rec.info || typeof rec.info !== "object") return null;
+  const duration = (rec.info as { duration?: unknown }).duration;
+  if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) return null;
+  if (duration > 48 * 60 * 60) return null;
+  return duration;
 }
 
 /** http(s) only. The audio element tries the link; a page that is not an audio file fails in the player. */

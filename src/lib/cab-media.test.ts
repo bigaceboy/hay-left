@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   clipboardYoutubeUrl,
+  formatMediaClock,
   httpMediaUrl,
   parseYoutubeId,
+  readYoutubeDuration,
   readYoutubePlayerState,
   readYoutubeSeconds,
+  seekTouchClearsCenteredPlay,
   shouldResumeYoutube,
+  YOUTUBE_SEEK_TOUCH_PX,
   youtubeEmbedUrl,
   youtubeHoldsWake,
   youtubeMessageOrigin,
@@ -40,6 +44,7 @@ describe("youtube links", () => {
     assert.equal(url.searchParams.get("enablejsapi"), "1");
     assert.equal(url.searchParams.get("playsinline"), "1");
     assert.equal(url.searchParams.get("origin"), "https://hay-left.netlify.app");
+    assert.equal(url.searchParams.get("controls"), "0");
     assert.equal(url.searchParams.get("start"), null);
   });
 
@@ -70,6 +75,34 @@ describe("youtube links", () => {
     assert.equal(youtubeHoldsWake(0), false);
     assert.equal(youtubeHoldsWake(5), false);
     assert.equal(youtubeHoldsWake(-1), false);
+  });
+
+  it("reads a video length for the seek bar", () => {
+    assert.equal(
+      readYoutubeDuration({ event: "infoDelivery", info: { duration: 212.4, currentTime: 3 } }),
+      212.4,
+    );
+    assert.equal(readYoutubeDuration({ event: "initialDelivery", info: { duration: 95 } }), 95);
+    assert.equal(readYoutubeDuration('{"event":"infoDelivery","info":{"duration":40}}'), 40);
+    assert.equal(readYoutubeDuration({ event: "infoDelivery", info: { currentTime: 4 } }), null);
+    assert.equal(readYoutubeDuration({ event: "infoDelivery", info: { duration: 0 } }), null);
+    assert.equal(readYoutubeDuration({ event: "infoDelivery", info: { duration: -2 } }), null);
+    assert.equal(readYoutubeDuration({ event: "onStateChange", info: 1 }), null);
+  });
+
+  it("prints a short clock and keeps the seek touch target under the play button", () => {
+    assert.equal(formatMediaClock(0), "0:00");
+    assert.equal(formatMediaClock(9.9), "0:09");
+    assert.equal(formatMediaClock(65), "1:05");
+    assert.equal(formatMediaClock(3600), "1:00:00");
+    assert.equal(formatMediaClock(-1), "0:00");
+    assert.equal(formatMediaClock(Number.NaN), "0:00");
+    assert.equal(YOUTUBE_SEEK_TOUCH_PX >= 44, true);
+    // Mini card is w-56 with a 1px border. The picture is 16:9 inside that.
+    const viewerHeight = ((224 - 2) * 9) / 16;
+    assert.equal(seekTouchClearsCenteredPlay(viewerHeight), true);
+    assert.equal(seekTouchClearsCenteredPlay(viewerHeight, viewerHeight), false);
+    assert.equal(seekTouchClearsCenteredPlay(viewerHeight, 48, 20), false);
   });
 
   it("reads player state only from youtube messages", () => {

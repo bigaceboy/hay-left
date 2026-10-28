@@ -1,14 +1,27 @@
-import { createContext, useContext, useEffect, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
+import { ChevronRight, Pause, Play } from "lucide-react";
 import {
   clipboardYoutubeUrl,
+  formatMediaClock,
   httpMediaUrl,
   parseYoutubeId,
+  readYoutubeDuration,
   readYoutubePlayerState,
   readYoutubeSeconds,
   readYoutubeSpot,
   shouldResumeYoutube,
   writeYoutubeSpot,
+  YOUTUBE_SEEK_TOUCH_PX,
+  YOUTUBE_VIEWER_PLAY_PX,
   youtubeEmbedUrl,
   youtubeHoldsWake,
   youtubeMessageOrigin,
@@ -144,6 +157,60 @@ function openListen(media: CabMediaApi) {
   if (media.mode === "youtube") void pasteClipboardYoutube(media.setYoutube);
 }
 
+function YoutubeSeekBar({
+  position,
+  duration,
+  onSeek,
+}: {
+  position: number;
+  duration: number;
+  onSeek: (seconds: number) => void;
+}) {
+  const ready = duration > 0;
+  const shown = ready ? Math.min(duration, Math.max(0, position)) : 0;
+  const pct = ready ? (shown / duration) * 100 : 0;
+  return (
+    <div
+      className="absolute inset-x-0 bottom-0 z-20 translate-y-1/2 touch-none"
+      style={{ height: YOUTUBE_SEEK_TOUCH_PX }}
+    >
+      {ready && (
+        <div className="pointer-events-none absolute inset-x-3 bottom-0 flex justify-between text-[0.65rem] leading-none font-semibold text-fg">
+          <span>{formatMediaClock(shown)}</span>
+          <span>{formatMediaClock(duration)}</span>
+        </div>
+      )}
+      <div className="pointer-events-none absolute top-1/2 right-3 left-3 h-1 -translate-y-1/2 rounded-full bg-white/40">
+        <div className="h-full rounded-full bg-amber" style={{ width: `${pct}%` }} />
+      </div>
+      <div
+        className="pointer-events-none absolute top-1/2 size-4 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow ring-1 ring-black/40"
+        style={{ left: `calc(0.75rem + (100% - 1.5rem) * ${pct / 100})` }}
+      />
+      <input
+        type="range"
+        min={0}
+        max={ready ? duration : 0}
+        step={0.1}
+        value={shown}
+        disabled={!ready}
+        aria-label="Seek"
+        aria-valuetext={
+          ready
+            ? `${formatMediaClock(shown)} of ${formatMediaClock(duration)}`
+            : "Video length unknown"
+        }
+        onChange={(event) => {
+          const seconds = Number(event.target.value);
+          if (Number.isFinite(seconds)) onSeek(seconds);
+        }}
+        className="cab-seek absolute top-0 left-3 m-0 h-full cursor-pointer disabled:cursor-default"
+        style={{ width: "calc(100% - 1.5rem)" }}
+      />
+    </div>
+  );
+}
+
 export function ListenButton({ compact = false }: { compact?: boolean }) {
   const media = useCabMedia();
   const label = modeLabel(media.mode) + (media.playing ? " · playing" : "");
@@ -188,6 +255,9 @@ export function CabMediaLayer() {
   const resumeFor = useRef<{ id: string; seconds: number } | null>(null);
   const [note, setNote] = useState("");
   const [localEpisode, setLocalEpisode] = useState<{ url: string; name: string } | null>(null);
+  const [position, setPosition] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const seekHold = useRef<{ seconds: number; until: number } | null>(null);
   const youtubeId = media.mode === "youtube" ? parseYoutubeId(media.youtube) : null;
   const podcastUrl = media.mode === "podcast" ? httpMediaUrl(media.podcast) : null;
   const origin = typeof window === "undefined" ? "" : window.location.origin;
@@ -195,7 +265,15 @@ export function CabMediaLayer() {
     const saved = readYoutubeSpot();
     resumeFor.current = { id: youtubeId, seconds: saved?.id === youtubeId ? saved.seconds : 0 };
   }
-  const youtubeSrc = youtubeId ? youtubeEmbedUrl(youtubeId, origin, resumeFor.current?.seconds ?? 0) : "";
+  const youtubeSrc = youtubeId
+    ? youtubeEmbedUrl(youtubeId, origin, resumeFor.current?.seconds ?? 0)
+    : "";
+
+  useEffect(() => {
+    seekHold.current = null;
+    setPosition(resumeFor.current?.id === youtubeId ? resumeFor.current.seconds : 0);
+    setDuration(0);
+  }, [youtubeId]);
 
   const postCommand = (func: string, args: unknown[] = []) => {
     const frame = frameRef.current?.contentWindow;
@@ -216,6 +294,8 @@ export function CabMediaLayer() {
       if (frameRef.current && event.source !== frameRef.current.contentWindow) return;
       const playerState = readYoutubePlayerState(event.data);
       if (playerState != null) setPlayingRef.current(youtubeHoldsWake(playerState));
+      const reportedDuration = readYoutubeDuration(event.data);
+      if (reportedDuration != null) setDuration(reportedDuration);
       const seconds = readYoutubeSeconds(event.data);
       const id = resumeFor.current?.id;
       if (seconds == null || !id) return;
@@ -225,6 +305,10 @@ export function CabMediaLayer() {
         postCommand("seekTo", [Math.floor(kept), true]);
         return;
       }
+      // A scrub just moved the thumb. Ignore a stale clock until the player catches up.
+      const hold = seekHold.current;
+      if (hold && Date.now() < hold.until && Math.abs(seconds - hold.seconds) > 1.5) return;
+      seekHold.current = null;
       // A reload can report 0 before the saved place is restored. One low sample is not a rewind.
       if (seconds < 1.5 && kept >= 8) {
         lowSamples.current += 1;
@@ -232,8 +316,12 @@ export function CabMediaLayer() {
       }
       lowSamples.current = 0;
       rememberTime(id, seconds);
+      setPosition(seconds);
     };
-    const askTime = () => postCommand("getCurrentTime");
+    const askTime = () => {
+      postCommand("getCurrentTime");
+      postCommand("getDuration");
+    };
     const onHide = () => {
       const id = resumeFor.current?.id;
       if (id && playedRef.current > 0) writeYoutubeSpot(id, playedRef.current);
@@ -300,7 +388,7 @@ export function CabMediaLayer() {
     const start = drag.current;
     if (!start) return;
     const width = 232;
-    const height = 180;
+    const height = media.mode === "podcast" ? 180 : 230;
     const left = Math.min(Math.max(8, start.left + event.clientX - start.x), window.innerWidth - width - 8);
     const top = Math.min(Math.max(8, start.top + event.clientY - start.y), window.innerHeight - height - 8);
     setSpot({ left, top });
@@ -322,26 +410,65 @@ export function CabMediaLayer() {
             className="flex cursor-grab touch-none items-center justify-between gap-2 px-2 py-1 text-xs font-semibold"
           >
             <span>YouTube</span>
-            <button type="button" onClick={() => choose("off")} className="rounded-md px-2 py-1 text-muted">
+            <button
+              type="button"
+              onClick={() => choose("off")}
+              className="rounded-md px-2 py-1 text-muted"
+            >
               Stop
             </button>
           </div>
-          <iframe
-            ref={frameRef}
-            title="YouTube"
-            src={youtubeSrc}
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-            allowFullScreen
-            onLoad={() => {
-              const frame = frameRef.current?.contentWindow;
-              if (!frame) return;
-              frame.postMessage('{"event":"listening","id":1,"channel":"widget"}', "*");
-              const seconds = resumeFor.current?.seconds ?? 0;
-              if (seconds >= 1) frame.postMessage(JSON.stringify({ event: "command", func: "seekTo", args: [seconds, true] }), "*");
-            }}
-            className="aspect-video w-full bg-black"
-          />
-          <p className="px-2 py-1 text-[0.65rem] text-muted">Drag the bar. GPS keeps running.</p>
+          <div className="relative">
+            <iframe
+              ref={frameRef}
+              title="YouTube"
+              src={youtubeSrc}
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+              allowFullScreen
+              onLoad={() => {
+                const frame = frameRef.current?.contentWindow;
+                if (!frame) return;
+                frame.postMessage('{"event":"listening","id":1,"channel":"widget"}', "*");
+                const seconds = resumeFor.current?.seconds ?? 0;
+                if (seconds >= 1)
+                  frame.postMessage(
+                    JSON.stringify({ event: "command", func: "seekTo", args: [seconds, true] }),
+                    "*",
+                  );
+                frame.postMessage(
+                  JSON.stringify({ event: "command", func: "getDuration", args: [] }),
+                  "*",
+                );
+              }}
+              className="pointer-events-none aspect-video w-full bg-black"
+            />
+            <button
+              type="button"
+              aria-label={media.playing ? "Pause" : "Play"}
+              onClick={() => postCommand(media.playing ? "pauseVideo" : "playVideo")}
+              className="absolute top-1/2 left-1/2 z-10 grid -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full border border-white/40 bg-black/55 text-white shadow"
+              style={{ width: YOUTUBE_VIEWER_PLAY_PX, height: YOUTUBE_VIEWER_PLAY_PX }}
+            >
+              {media.playing ? (
+                <Pause className="size-5" />
+              ) : (
+                <Play className="size-5 translate-x-px" />
+              )}
+            </button>
+            <YoutubeSeekBar
+              position={position}
+              duration={duration}
+              onSeek={(seconds) => {
+                seekHold.current = { seconds, until: Date.now() + 1500 };
+                setPosition(seconds);
+                const id = resumeFor.current?.id;
+                if (id) rememberTime(id, seconds);
+                postCommand("seekTo", [Math.floor(seconds), true]);
+              }}
+            />
+          </div>
+          <div aria-hidden style={{ height: YOUTUBE_SEEK_TOUCH_PX / 2 + 8 }} />
+          <p className="px-2 pb-1 text-[0.65rem] text-muted">Drag the bar. GPS keeps running.</p>
         </div>
       )}
 
@@ -359,7 +486,11 @@ export function CabMediaLayer() {
             className="mb-1 flex cursor-grab touch-none items-center justify-between gap-2 text-xs font-semibold"
           >
             <span className="truncate">{localEpisode ? localEpisode.name : "Podcast"}</span>
-            <button type="button" onClick={() => choose("off")} className="rounded-md px-2 py-1 text-muted">
+            <button
+              type="button"
+              onClick={() => choose("off")}
+              className="rounded-md px-2 py-1 text-muted"
+            >
               Stop
             </button>
           </div>
@@ -388,7 +519,9 @@ export function CabMediaLayer() {
           <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-4">
             <h2 className="text-lg font-semibold">Listen</h2>
             <p className="mt-1 text-sm text-muted">
-              Optional. GPS keeps counting either way. The quiet keep-awake clip turns off only while YouTube or the podcast is playing, and comes back when it stops. Leave the screen on. A locked phone can still pause GPS.
+              Optional. GPS keeps counting either way. The quiet keep-awake clip turns off only
+              while YouTube or the podcast is playing, and comes back when it stops. Leave the
+              screen on. A locked phone can still pause GPS.
             </p>
             <div className="mt-3 grid grid-cols-3 gap-2">
               {(["off", "youtube", "podcast"] as const).map((mode) => (
@@ -445,7 +578,9 @@ export function CabMediaLayer() {
                 onSubmit={(event) => {
                   event.preventDefault();
                   const url = httpMediaUrl(media.podcast);
-                  setNote(url ? "Press play on the episode." : "Paste a full http or https audio link.");
+                  setNote(
+                    url ? "Press play on the episode." : "Paste a full http or https audio link.",
+                  );
                   media.setSheet(!url);
                 }}
               >
@@ -464,7 +599,8 @@ export function CabMediaLayer() {
                   Downloaded on this phone
                 </button>
                 <p className="mt-1 text-sm text-muted">
-                  Opens the phone’s audio list. Pocket Casts keeps its downloads inside that app, so an episode shows up here only when the phone shares it.
+                  Opens the phone’s audio list. Pocket Casts keeps its downloads inside that app, so
+                  an episode shows up here only when the phone shares it.
                 </p>
                 <label className="mt-3 block text-sm text-muted" htmlFor="cab-podcast">
                   Episode audio link
@@ -487,7 +623,9 @@ export function CabMediaLayer() {
                   aria-label="Podcast audio link"
                   className="mt-1 h-12 w-full rounded-xl border border-line bg-bg px-3 text-base"
                 />
-                <p className="mt-1 text-sm text-muted">Or paste a file address, usually an .mp3, not the show’s web page.</p>
+                <p className="mt-1 text-sm text-muted">
+                  Or paste a file address, usually an .mp3, not the show’s web page.
+                </p>
                 <button
                   type="submit"
                   className="mt-2 flex h-12 w-full items-center justify-center rounded-xl border border-transparent bg-amber text-base font-semibold text-amber-ink"

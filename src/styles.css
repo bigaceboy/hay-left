@@ -107,6 +107,27 @@
   touch-action: none;
 }
 
+/* Nearly invisible, but not opacity 0, so a phone still treats the seek input as a control. */
+.cab-seek {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  opacity: 0.02;
+  touch-action: none;
+}
+
+.cab-seek::-webkit-slider-runnable-track {
+  height: 44px;
+  background: transparent;
+}
+
+.cab-seek::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  height: 44px;
+  width: 44px;
+  background: transparent;
+}
+
 @media (orientation: landscape) and (max-height: 520px) {
   .work-screen {
     grid-template-columns: minmax(0, 1fr) 15.5rem;
