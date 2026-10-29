@@ -258,6 +258,8 @@ export function CabMediaLayer() {
   const [position, setPosition] = useState(0);
   const [duration, setDuration] = useState(0);
   const seekHold = useRef<{ seconds: number; until: number } | null>(null);
+  const [chromeUntil, setChromeUntil] = useState(0);
+  const hideTimer = useRef<number | null>(null);
   const youtubeId = media.mode === "youtube" ? parseYoutubeId(media.youtube) : null;
   const podcastUrl = media.mode === "podcast" ? httpMediaUrl(media.podcast) : null;
   const origin = typeof window === "undefined" ? "" : window.location.origin;
@@ -268,12 +270,36 @@ export function CabMediaLayer() {
   const youtubeSrc = youtubeId
     ? youtubeEmbedUrl(youtubeId, origin, resumeFor.current?.seconds ?? 0)
     : "";
+  const showPause = media.playing && chromeUntil > Date.now();
+
+  const revealPause = () => {
+    if (hideTimer.current != null) window.clearTimeout(hideTimer.current);
+    const ms = 2000;
+    setChromeUntil(Date.now() + ms);
+    hideTimer.current = window.setTimeout(() => {
+      hideTimer.current = null;
+      setChromeUntil(0);
+    }, ms);
+  };
+  const revealPauseRef = useRef(revealPause);
+  revealPauseRef.current = revealPause;
 
   useEffect(() => {
     seekHold.current = null;
     setPosition(resumeFor.current?.id === youtubeId ? resumeFor.current.seconds : 0);
     setDuration(0);
   }, [youtubeId]);
+
+  useEffect(() => {
+    if (!media.playing || !youtubeId) return;
+    revealPauseRef.current();
+    return () => {
+      if (hideTimer.current != null) {
+        window.clearTimeout(hideTimer.current);
+        hideTimer.current = null;
+      }
+    };
+  }, [media.playing, youtubeId]);
 
   const postCommand = (func: string, args: unknown[] = []) => {
     const frame = frameRef.current?.contentWindow;
@@ -442,19 +468,24 @@ export function CabMediaLayer() {
               }}
               className="pointer-events-none aspect-video w-full bg-black"
             />
-            <button
-              type="button"
-              aria-label={media.playing ? "Pause" : "Play"}
-              onClick={() => postCommand(media.playing ? "pauseVideo" : "playVideo")}
-              className="absolute top-1/2 left-1/2 z-10 grid -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full border border-white/40 bg-black/55 text-white shadow"
-              style={{ width: YOUTUBE_VIEWER_PLAY_PX, height: YOUTUBE_VIEWER_PLAY_PX }}
-            >
-              {media.playing ? (
-                <Pause className="size-5" />
-              ) : (
-                <Play className="size-5 translate-x-px" />
-              )}
-            </button>
+            {media.playing && (
+              <button type="button" aria-label="Show pause" onClick={revealPause} className="absolute inset-0" />
+            )}
+            {(!media.playing || showPause) && (
+              <button
+                type="button"
+                aria-label={media.playing ? "Pause" : "Play"}
+                onClick={() => postCommand(media.playing ? "pauseVideo" : "playVideo")}
+                className="absolute top-1/2 left-1/2 z-10 grid -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full border border-white/40 bg-black/55 text-white shadow"
+                style={{ width: YOUTUBE_VIEWER_PLAY_PX, height: YOUTUBE_VIEWER_PLAY_PX }}
+              >
+                {media.playing ? (
+                  <Pause className="size-5" />
+                ) : (
+                  <Play className="size-5 translate-x-px" />
+                )}
+              </button>
+            )}
             <YoutubeSeekBar
               position={position}
               duration={duration}

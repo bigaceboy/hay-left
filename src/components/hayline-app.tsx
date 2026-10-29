@@ -155,8 +155,9 @@ function fieldWorkLine(snap: Snap, fieldId: string, sim: boolean): string {
   if (dist > 20) parts.push(lenText(dist, snap.units));
   if (rows.length > 0) parts.push(rows.length + (rows.length === 1 ? " outing" : " outings"));
   const ring = snap.rings.find((item) => item.id === fieldId);
+  const finished = snap.fields.some((field) => field.id === fieldId && field.done);
   const leftM2 = ring?.boundaryM2 != null ? ring.boundaryM2 - ring.coveredM2 : 0;
-  if (ring?.leftSec != null && leftM2 > 1) parts.push(leftLabel(ring.leftSec) + " left");
+  if (!finished && ring?.leftSec != null && leftM2 > 1) parts.push(leftLabel(ring.leftSec) + " left");
   if (parts.length === 0) return "No saved outing yet";
   return parts.join(" · ");
 }
@@ -385,7 +386,7 @@ export function HaylineApp() {
           recap={recap}
           visits={engine.outingReview()}
           onSave={() => {
-            engine.keepOuting();
+            engine.keepOuting(true);
             setView("home");
           }}
           onDiscard={() => {
@@ -1285,6 +1286,7 @@ function Home({
   const progress = snap.trackMode !== "guide";
   const modeName = progress ? "GPS Progress" : "GPS Guide";
   const gpsRunning = snap.running && snap.source === "gps";
+  const jobStillOpen = snap.fields.some((field) => !field.sim && field.inJob && !field.done);
   return (
     <>
     <main className="mx-auto min-h-dvh w-full max-w-lg overflow-auto px-4 pt-6 safe-b">
@@ -1478,14 +1480,25 @@ function Home({
       {snap.jobCount > 0 && (
         <section className="mt-4 rounded-2xl border border-line bg-surface px-4 py-3">
           <p className="text-sm text-muted">This job</p>
-          <p className="mt-1 text-lg font-semibold">
-            {snap.jobCount} field{snap.jobCount === 1 ? "" : "s"} · {areaText(snap.jobLeftM2, snap.units)} {areaUnit(snap.units)} left
-          </p>
-          <p className="text-sm text-muted">
-            {snap.jobLeftSec == null
-              ? "Time left shows once the tractor is moving."
-              : leftLabel(snap.jobLeftSec) + " at " + pacePhrase(snap)}
-          </p>
+          {jobStillOpen ? (
+            <>
+              <p className="mt-1 text-lg font-semibold">
+                {snap.jobCount} field{snap.jobCount === 1 ? "" : "s"} · {areaText(snap.jobLeftM2, snap.units)} {areaUnit(snap.units)} left
+              </p>
+              <p className="text-sm text-muted">
+                {snap.jobLeftSec == null
+                  ? "Time left shows once the tractor is moving."
+                  : leftLabel(snap.jobLeftSec) + " at " + pacePhrase(snap)}
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="mt-1 text-lg font-semibold">
+                {snap.jobCount} field{snap.jobCount === 1 ? "" : "s"} · {activity.label} complete
+              </p>
+              <p className="text-sm text-muted">The whole job is covered.</p>
+            </>
+          )}
         </section>
       )}
 
@@ -1518,12 +1531,19 @@ function Home({
                 name={f.name}
                 number={f.sim ? undefined : numbers.get(f.id)}
                 detail={
-                  areaText(f.acresM2, snap.units) +
-                  " " +
-                  areaUnit(snap.units) +
-                  " covered" +
-                  (f.boundaryM2 != null ? " · " + areaText(f.boundaryM2, snap.units) + " " + areaUnit(snap.units) + " field" : "") +
-                  (f.done ? " · " + activity.label + " complete" : "") +
+                  (f.done
+                    ? (f.boundaryM2 != null
+                        ? areaText(f.boundaryM2, snap.units) + " " + areaUnit(snap.units) + " field · "
+                        : "") +
+                      activity.label +
+                      " complete"
+                    : areaText(f.acresM2, snap.units) +
+                      " " +
+                      areaUnit(snap.units) +
+                      " covered" +
+                      (f.boundaryM2 != null
+                        ? " · " + areaText(f.boundaryM2, snap.units) + " " + areaUnit(snap.units) + " field"
+                        : "")) +
                   (f.hasAb ? " · AB saved" : "") +
                   (f.inJob ? " · In " + activity.label : "")
                 }
@@ -2062,12 +2082,17 @@ function FieldSwitch({
                 name={f.name}
                 number={numbers.get(f.id)}
                 detail={
-                  areaText(f.acresM2, snap.units) +
-                  " " +
-                  areaUnit(snap.units) +
-                  " covered" +
-                  (f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : "") +
-                  (f.done ? " · " + jobMeta(snap.job).label + " complete" : "") +
+                  (f.done
+                    ? (f.boundaryM2 != null
+                        ? areaText(f.boundaryM2, snap.units) + " " + areaUnit(snap.units) + " field · "
+                        : "") +
+                      jobMeta(snap.job).label +
+                      " complete"
+                    : areaText(f.acresM2, snap.units) +
+                      " " +
+                      areaUnit(snap.units) +
+                      " covered" +
+                      (f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : "")) +
                   (here ? " · Paused" : f.inJob ? " · In " + jobMeta(snap.job).label : "")
                 }
                 stats={fieldWorkLine(snap, f.id, false)}
@@ -2163,9 +2188,17 @@ function Fields({
                       <div className="min-w-0">
                         <p className="truncate font-semibold">{f.name}</p>
                         <p className="text-sm text-muted">
-                          {areaText(f.acresM2, snap.units)} {areaUnit(snap.units)} covered
-                          {f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : ""}
-                          {f.done ? " · " + jobMeta(snap.job).label + " complete" : ""}
+                          {f.done
+                            ? (f.boundaryM2 != null
+                                ? areaText(f.boundaryM2, snap.units) + " " + areaUnit(snap.units) + " field · "
+                                : "") +
+                              jobMeta(snap.job).label +
+                              " complete"
+                            : areaText(f.acresM2, snap.units) +
+                              " " +
+                              areaUnit(snap.units) +
+                              " covered" +
+                              (f.boundaryM2 != null ? " of " + areaText(f.boundaryM2, snap.units) : "")}
                           {f.hasAb ? " · AB line saved" : ""}
                           {f.sim ? " · Practice" : ""}
                         </p>

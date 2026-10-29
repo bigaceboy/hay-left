@@ -43,8 +43,8 @@ describe("youtube links", () => {
     assert.equal(url.pathname, `/embed/${ID}`);
     assert.equal(url.searchParams.get("enablejsapi"), "1");
     assert.equal(url.searchParams.get("playsinline"), "1");
-    assert.equal(url.searchParams.get("origin"), "https://hay-left.netlify.app");
     assert.equal(url.searchParams.get("controls"), "0");
+    assert.equal(url.searchParams.get("origin"), "https://hay-left.netlify.app");
     assert.equal(url.searchParams.get("start"), null);
   });
 

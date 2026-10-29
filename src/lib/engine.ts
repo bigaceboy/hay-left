@@ -871,13 +871,17 @@ function buildSnap(): Snap {
     const coveredM2 = fieldCoveredM2(f);
     const leftM2 = boundaryM2 == null ? 0 : Math.max(0, boundaryM2 - coveredM2);
     const inJob = state.jobIds.includes(f.id);
-    const leftSec = boundaryM2 == null ? null : secondsFor(leftM2, shown.pace);
+    // A finished activity counts as the whole field. GPS gaps from a locked phone are not leftover work.
+    const finished = workSlot(f)?.done === true;
+    const leftSec = boundaryM2 == null || finished ? null : secondsFor(leftM2, shown.pace);
     if (inJob && boundaryM2 != null) {
       jobCount += 1;
-      jobLeftM2 += leftM2;
-      if (leftSec != null) {
-        jobLeftSec += leftSec;
-        jobTimed += 1;
+      if (!finished) {
+        jobLeftM2 += leftM2;
+        if (leftSec != null) {
+          jobLeftSec += leftSec;
+          jobTimed += 1;
+        }
       }
     }
     rings.push({
@@ -1713,6 +1717,29 @@ function commitVisits(current: SessionRec | null): void {
   pendingVisits = [];
   for (let i = all.length - 1; i >= 0; i--) state.sessions.unshift(all[i]);
   if (state.sessions.length > 300) state.sessions.length = 300;
+}
+
+/** Save outing means the farmer is done with those fields. The route stays. */
+function finishSavedFields(visits: SessionRec[]): void {
+  const seen = new Set<string>();
+  for (const visit of visits) {
+    if (!visit.fieldId || seen.has(visit.fieldId + ":" + visit.job)) continue;
+    seen.add(visit.fieldId + ":" + visit.job);
+    const f = state.fields.find((x) => x.id === visit.fieldId && !x.sim);
+    if (!f) continue;
+    const job = isJob(visit.job) ? visit.job : state.job;
+    if (f.id === state.activeFieldId && job === state.job) syncActive();
+    const work = ensureWork(f);
+    const prev = work[job] ?? blankWork();
+    work[job] = {
+      path: clonePath(prev.path),
+      coveredB64: prev.coveredB64,
+      acresM2: prev.acresM2,
+      done: true,
+    };
+    if (job === state.job) mirrorJob(f);
+    f.updated = Date.now();
+  }
 }
 
 /** Next GPS fix is a fresh position in this field's frame, not a jump from the field we left. */
@@ -2743,13 +2770,16 @@ export const engine = {
     emitNow();
     return shown;
   },
-  keepOuting(): void {
+  /** Saves the outing. finish marks those fields done for this activity. Save and keep going does not. */
+  keepOuting(finish = false): void {
     const visits = heldVisits;
     const current = heldCurrent;
     heldVisits = [];
     heldCurrent = null;
     pendingVisits = visits;
+    const saved = current ? [...visits, current] : [...visits];
     commitVisits(current);
+    if (finish) finishSavedFields(saved);
     clearOutingHold();
     persist();
     emitNow();

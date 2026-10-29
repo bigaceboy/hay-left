@@ -44,7 +44,7 @@ export function youtubeEmbedUrl(id: string, origin: string, startSeconds = 0): s
   url.searchParams.set("playsinline", "1");
   url.searchParams.set("rel", "0");
   url.searchParams.set("modestbranding", "1");
-  // Native controls put the seek bar through the middle of this short viewer.
+  // Native controls put the seek bar through the middle and leave the pause button up.
   url.searchParams.set("controls", "0");
   if (origin) url.searchParams.set("origin", origin);
   const start = Math.floor(startSeconds);
